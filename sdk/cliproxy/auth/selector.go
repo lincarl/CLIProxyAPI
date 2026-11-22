@@ -1117,7 +1117,7 @@ const defaultRotationKeys = 4096
 
 // rotationKey scopes a rotation to a provider and model.
 func rotationKey(provider, model string) string {
-	return provider + ":" + canonicalModelKey(model)
+	return provider + ":" + canonicalModelLookupKey(model)
 }
 
 // ensureRotationKey returns a rotation map (key to the ID picked last) with room for key:
