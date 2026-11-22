@@ -16,6 +16,12 @@ The series sits on an official stable tag, oldest commit first.
    compatibility fix for v8.1.0, kept apart from the import.
 3. `chore(fork): add soonest-reset contract check and replay procedure`. This
    folder.
+4. `fix(routing): keep token counts from spending soonest-reset discovery`.
+5. `fix(routing): keep a Claude weekly reset through a Retry-After-only answer`.
+6. `chore(fork): cover token counts and Retry-After-only 429s in the contract`.
+
+Commits 2, 4 and 5 are fork fixes on top of the import. Commits 4 and 5 fix
+two routing blockers that a review of real Claude traffic found in the PR.
 
 A newer head of PR #7206 is a candidate for review, not an automatic source.
 Re-pin it only after reviewing the new diff, and keep the import commit equal to
@@ -53,6 +59,13 @@ headers that come back. Bounds:
 - One probe per credential. A probe is spent when the pick is made, even if the
   request fails before it reaches upstream. Concurrent picks probe each
   credential once.
+- Token counts (`/v1/messages/count_tokens`) are ranked like messages but never
+  spend a probe, because the proxy does not record their headers.
+- Each answer replaces the stored headers, so a Claude 429 with only
+  `Retry-After` would erase a known weekly reset. The selector remembers the
+  last weekly reset each Claude credential reported and ranks by it until an
+  answer reports a new one. The memory holds at most 4096 credentials and is
+  dropped when a credential is removed.
 - When a known weekly reset passes, the credential is probed once more for that
   rollover. Rollovers less than half a window apart (3.5 days for Claude) count
   as one.
@@ -96,7 +109,7 @@ refuses every other host. Claude OAuth credentials always connect to
 account or model request is involved. The report lists the refused outbound
 attempts, such as version checks.
 
-The checks, in two runs of the binary:
+The checks, in four runs of the binary:
 
 - Without session affinity, with `soonest-reset` in the config file. Discovery
   reaches each top-tier credential once. New requests, streaming and not, go to
@@ -109,10 +122,19 @@ The checks, in two runs of the binary:
 - With session affinity. Discovery reaches each credential once, new sessions go
   to the earliest weekly reset, and a session bound during discovery stays on
   its credential.
+- With token counts before messages. Three token counts after the start do not
+  stop the following messages from discovering every credential and then going
+  to the earliest weekly reset.
+- With a Retry-After-only 429. The earliest-reset credential answers once with
+  a 429 that carries only `Retry-After`. The request fails over, the credential
+  cools down, and the harness waits until v8 management reports the cooldown
+  over. The credential then gets the next request by its last known reset and,
+  once it reports a later reset, hands the traffic on.
 
-Stock v8.1.0 passes 7 of the 11 checks, because it treats `soonest-reset` as
-round-robin. The patched build passes all 11. Weekly rollover and the probe
-bounds need a controllable clock, so the unit tests from the PR cover them.
+Stock v8.1.0 passes 8 of the 15 checks, because it treats `soonest-reset` as
+round-robin. The patched build passes all 15. The build without commits 4 and 5
+passes 13: the two blocker checks fail. Weekly rollover and the probe bounds
+need a controllable clock, so the unit tests from the PR cover them.
 
 ## Weekly replay
 
@@ -155,6 +177,18 @@ run the contract again.
 The contract decides. When the stock build of an official stable release passes
 every check, the patch is no longer needed, whatever the upstream design looks
 like. Until then, keep replaying.
+
+## Remaining limits of the patch
+
+- A credential whose weekly reset was never learned, and whose one probe got
+  no weekly reset back (a transport error, an error without quota headers, or
+  a `Retry-After`-only 429), ranks as unknown until a restart or its removal.
+  It still gets traffic when every known credential is cooling or used up.
+- The weekly-reset memory covers Claude only. Codex snapshots can lose their
+  windows the same way.
+- Reset timestamps are not checked against the window length. A malformed far
+  future reset would rank a credential behind every credential with a sooner
+  reset until it reports another one.
 
 ## Known issues outside the patch
 
