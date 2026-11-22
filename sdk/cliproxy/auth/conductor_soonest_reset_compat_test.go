@@ -44,11 +44,17 @@ type soonestResetFixture struct {
 	attempts []string
 }
 
-func newSoonestResetFixture(t *testing.T, name string) *soonestResetFixture {
+func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *soonestResetFixture {
 	t.Helper()
 	now := time.Now()
+	var selector Selector = &SoonestResetSelector{}
+	if sessionAffinity {
+		affinity := NewSessionAffinitySelector(selector)
+		t.Cleanup(affinity.Stop)
+		selector = affinity
+	}
 	f := &soonestResetFixture{
-		manager: NewManager(nil, &SoonestResetSelector{}, nil),
+		manager: NewManager(nil, selector, nil),
 		prefix:  "soonest-reset-compat-" + name + "-",
 		model:   "claude-soonest-reset-compat-" + name,
 		weekly: map[string]time.Time{
@@ -88,20 +94,41 @@ func newSoonestResetFixture(t *testing.T, name string) *soonestResetFixture {
 		id := f.prefix + account
 		registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: f.model}})
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
-		if _, errRegister := f.manager.Register(context.Background(), &Auth{ID: id, Provider: "claude", Status: StatusActive}); errRegister != nil {
+		auth := &Auth{ID: id, Provider: "claude", Status: StatusActive, Metadata: map[string]any{"email": account + "@example.invalid"}}
+		if _, errRegister := f.manager.Register(context.Background(), auth); errRegister != nil {
 			t.Fatalf("Register(%s) error = %v", id, errRegister)
 		}
 	}
 	return f
 }
 
+func (f *soonestResetFixture) set(account string, sparse bool, weeklyIn time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sparse[account] = sparse
+	if weeklyIn != 0 {
+		f.weekly[account] = time.Now().Add(weeklyIn)
+	}
+}
+
 // execute sends one message and returns every upstream attempt it made.
 func (f *soonestResetFixture) execute(t *testing.T) []string {
+	t.Helper()
+	return f.executeIn(t, "")
+}
+
+// executeIn sends one message in session (none when empty) and returns every upstream
+// attempt it made.
+func (f *soonestResetFixture) executeIn(t *testing.T, session string) []string {
 	t.Helper()
 	f.mu.Lock()
 	before := len(f.attempts)
 	f.mu.Unlock()
-	_, errExecute := f.manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: f.model}, cliproxyexecutor.Options{Metadata: map[string]any{}})
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{}}
+	if session != "" {
+		opts.Headers = http.Header{"X-Session-Id": {session}}
+	}
+	_, errExecute := f.manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: f.model}, opts)
 	if errExecute != nil {
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
@@ -115,17 +142,23 @@ func (f *soonestResetFixture) served(t *testing.T, n int) []string {
 	t.Helper()
 	var accounts []string
 	for i := 0; i < n; i++ {
-		attempts := f.execute(t)
-		if len(attempts) != 1 {
-			t.Fatalf("message %d made upstream attempts %v, want exactly one", i, attempts)
-		}
-		accounts = append(accounts, attempts[0])
+		accounts = append(accounts, f.servedIn(t, ""))
 	}
 	return accounts
 }
 
+// servedIn sends one message in session that must reach one account and returns it.
+func (f *soonestResetFixture) servedIn(t *testing.T, session string) string {
+	t.Helper()
+	attempts := f.executeIn(t, session)
+	if len(attempts) != 1 {
+		t.Fatalf("message in session %q made upstream attempts %v, want exactly one", session, attempts)
+	}
+	return attempts[0]
+}
+
 func TestManagerSoonestResetTokenCountsDoNotSpendDiscovery(t *testing.T) {
-	f := newSoonestResetFixture(t, "count")
+	f := newSoonestResetFixture(t, "count", false)
 	for i := 0; i < 3; i++ {
 		if _, errCount := f.manager.ExecuteCount(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: f.model}, cliproxyexecutor.Options{Metadata: map[string]any{}}); errCount != nil {
 			t.Fatalf("ExecuteCount() error = %v", errCount)
@@ -141,7 +174,7 @@ func TestManagerSoonestResetTokenCountsDoNotSpendDiscovery(t *testing.T) {
 
 func TestManagerSoonestResetRediscoversAfterSparseRateLimit(t *testing.T) {
 	withQuotaCooldownEnabled(t)
-	f := newSoonestResetFixture(t, "sparse")
+	f := newSoonestResetFixture(t, "sparse", false)
 	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
 		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
 	}
@@ -173,5 +206,66 @@ func TestManagerSoonestResetRediscoversAfterSparseRateLimit(t *testing.T) {
 	}
 	if got := f.served(t, 2); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("after b's cooldown served %v, want [b c]: b is tried by its last known reset, then ranks by the new one", got)
+	}
+}
+
+func TestManagerSoonestResetStickySparseRateLimitKeepsEarliestReset(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	f := newSoonestResetFixture(t, "sticky", true)
+	f.set("c", false, 12*time.Hour)
+	discovery := []string{f.servedIn(t, "discover-a"), f.servedIn(t, "discover-b"), f.servedIn(t, "discover-c")}
+	if !slices.Equal(discovery, []string{"a", "b", "c"}) {
+		t.Fatalf("discovery served %v, want [a b c]", discovery)
+	}
+
+	// c reported the earliest reset only in answer to its probe. Its next request is sticky,
+	// so no fresh selection ranks it before the sparse 429.
+	f.set("c", true, 0)
+	if got := f.executeIn(t, "discover-c"); !slices.Equal(got, []string{"c", "b"}) {
+		t.Fatalf("sticky request with a sparse 429 made upstream attempts %v, want [c b]", got)
+	}
+	idC := f.prefix + "c"
+	if observed, _ := f.manager.GetByID(idC); observed == nil || observed.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Reset"] != "" || IsAuthAvailableForModel(observed, f.model, time.Now()) {
+		t.Fatalf("c after the sparse 429 = %#v, want a Retry-After-only snapshot and a cooldown", observed)
+	}
+
+	f.set("c", false, 0)
+	if _, _, errReset := f.manager.ResetQuota(context.Background(), idC); errReset != nil {
+		t.Fatalf("ResetQuota(c) error = %v", errReset)
+	}
+	if got := []string{f.servedIn(t, "fresh-1"), f.servedIn(t, "fresh-2")}; !slices.Equal(got, []string{"c", "c"}) {
+		t.Fatalf("fresh sessions after c's cooldown served %v, want [c c] (c still resets first)", got)
+	}
+
+	f.set("c", false, 60*time.Hour)
+	if got := []string{f.servedIn(t, "fresh-3"), f.servedIn(t, "fresh-4"), f.servedIn(t, "fresh-5")}; !slices.Equal(got, []string{"c", "b", "b"}) {
+		t.Fatalf("fresh sessions after c reports a later reset served %v, want [c b b]", got)
+	}
+}
+
+func TestManagerSoonestResetForgetsWeeklyResetOfAnotherAccount(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	f := newSoonestResetFixture(t, "identity", false)
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+	f.set("b", true, 0)
+	if got := f.execute(t); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("sparse 429 on b made upstream attempts %v, want [b c]", got)
+	}
+	idB := f.prefix + "b"
+	f.set("b", false, 0)
+	if _, _, errReset := f.manager.ResetQuota(context.Background(), idB); errReset != nil {
+		t.Fatalf("ResetQuota(b) error = %v", errReset)
+	}
+
+	// The credential now belongs to another account, which never reported a weekly reset.
+	relogged, _ := f.manager.GetByID(idB)
+	relogged.Metadata["email"] = "another-account@example.invalid"
+	if _, errUpdate := f.manager.Update(context.Background(), relogged); errUpdate != nil {
+		t.Fatalf("Update(b) error = %v", errUpdate)
+	}
+	if got := f.servedIn(t, ""); got != "c" {
+		t.Fatalf("after b changed account served %q, want c: the old account's reset must not rank b", got)
 	}
 }

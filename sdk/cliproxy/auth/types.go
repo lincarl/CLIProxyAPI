@@ -378,6 +378,9 @@ type QuotaState struct {
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
+	// weeklyReset keeps the last valid Claude weekly reset after a later answer
+	// replaced Signals without one. Like Signals it is observation data held in memory.
+	weeklyReset retainedWeeklyReset
 }
 
 // Clone returns an independent copy of the quota state.
