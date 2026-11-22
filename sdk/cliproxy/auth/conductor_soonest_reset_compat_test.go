@@ -138,3 +138,40 @@ func TestManagerSoonestResetTokenCountsDoNotSpendDiscovery(t *testing.T) {
 		t.Fatalf("messages after token counts served %v, want a, b and c discovered first, then b (earliest weekly reset)", got)
 	}
 }
+
+func TestManagerSoonestResetRediscoversAfterSparseRateLimit(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	f := newSoonestResetFixture(t, "sparse")
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	f.mu.Lock()
+	f.sparse["b"] = true
+	f.mu.Unlock()
+	if got := f.execute(t); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("sparse 429 on b made upstream attempts %v, want [b c]", got)
+	}
+	idB := f.prefix + "b"
+	observed, _ := f.manager.GetByID(idB)
+	if observed == nil || observed.Quota.Signals["Retry-After"] == "" || observed.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Reset"] != "" {
+		t.Fatalf("b's snapshot after the sparse 429 = %#v, want only Retry-After", observed)
+	}
+	if IsAuthAvailableForModel(observed, f.model, time.Now()) {
+		t.Fatal("b is not cooling down after the sparse 429")
+	}
+
+	// b answers normally again with a later weekly reset. ResetQuota clears only the
+	// cooldown and keeps the sparse snapshot, which is the state the cooldown leaves when it
+	// runs out, without waiting an hour.
+	f.mu.Lock()
+	f.sparse["b"] = false
+	f.weekly["b"] = time.Now().Add(60 * time.Hour)
+	f.mu.Unlock()
+	if _, _, errReset := f.manager.ResetQuota(context.Background(), idB); errReset != nil {
+		t.Fatalf("ResetQuota(b) error = %v", errReset)
+	}
+	if got := f.served(t, 2); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("after b's cooldown served %v, want [b c]: b is tried by its last known reset, then ranks by the new one", got)
+	}
+}
