@@ -1,0 +1,167 @@
+# Soonest-reset routing patch
+
+This folder belongs to the lincarl fork only. It holds the tools to keep the
+`routing.strategy: soonest-reset` patch on top of official CLIProxyAPI releases
+and to tell when an official release no longer needs it.
+
+## Patch series
+
+The series sits on an official stable tag, oldest commit first.
+
+1. `feat(routing): add soonest-reset credential routing strategy`. The net diff
+   of upstream PR [#7206](https://github.com/router-for-me/CLIProxyAPI/pull/7206)
+   at head `0457a2a4632c53f19611d402bb2b9b02b7aa6db0`, authored by OmarAlex24.
+   The commit message lists the six PR commits and the two conflict resolutions.
+2. `fix(routing): keep the case-insensitive round-robin rotation key`. A
+   compatibility fix for v8.1.0, kept apart from the import.
+3. `chore(fork): add soonest-reset contract check and replay procedure`. This
+   folder.
+
+A newer head of PR #7206 is a candidate for review, not an automatic source.
+Re-pin it only after reviewing the new diff, and keep the import commit equal to
+the PR diff.
+
+## Behavior
+
+- The strategy is opt-in. Set `routing.strategy: soonest-reset` in
+  `config.yaml`, through hot reload, or with `PATCH /v8/management/config` or
+  `PUT /v8/management/config/routing/strategy`. The deprecated
+  `/v0/management/routing/strategy` endpoint still rejects the value. Aliases
+  are `soonestreset`, `reset-first` and `resetfirst`.
+- The manager first narrows the candidates as for every strategy, which keeps
+  model eligibility, cooldowns, priority tiers, retries and failover. Inside the
+  highest available priority tier the selector picks the credential whose
+  weekly window (`anthropic-ratelimit-unified-7d-reset`) resets soonest.
+- The 5-hour reset does not affect the order. A used-up 5-hour or weekly
+  window, with status `rejected` or utilization of 1 or more, sorts the
+  credential last until that window resets. A 429 still puts the credential in
+  cooldown, and the request fails over to the next soonest credential.
+- With session affinity, existing bindings stay on their credential. Only new
+  sessions follow the ranking.
+- The signals are the passive quota headers the proxy already stores from each
+  upstream response. Nothing is polled, no token is fetched or refreshed for
+  this, and no auth file or priority is written.
+- `round-robin`, `weighted-round-robin` and `fill-first` behave as before.
+
+### Unknown and stale signals
+
+Quota snapshots live in memory, so after a restart every reset is unknown. The
+selector then sends one ordinary client request (a probe) to each credential of
+the top tier whose weekly reset is unknown, lowest ID first, and ranks it by the
+headers that come back. Bounds:
+
+- One probe per credential. A probe is spent when the pick is made, even if the
+  request fails before it reaches upstream. Concurrent picks probe each
+  credential once.
+- When a known weekly reset passes, the credential is probed once more for that
+  rollover. Rollovers less than half a window apart (3.5 days for Claude) count
+  as one.
+- A credential still unknown after its probe ranks after every credential with
+  a known reset and before used-up ones. Equal ranks take turns.
+- The probe record holds at most 4096 credentials and evicts nothing. Past the
+  cap, new credentials are not probed and rank as unknown. Removing a credential
+  drops its record.
+- Cooldowns apply before ranking, so a probe never goes to a cooling credential.
+
+### Scope taken from the PR
+
+The PR ranks more than Claude OAuth accounts. Claude API-key credentials are
+ranked by the same headers. Codex credentials are ranked by their primary and
+secondary windows. Other providers carry no windows, so each credential gets one
+probe and then they take turns, which matches round-robin on a stable pool.
+Mixed-provider routes rank the pooled candidates. `weight` is ignored. In Home
+mode, Home schedules credentials and the strategy does not apply.
+
+## Contract check
+
+`contract.py` runs a built binary against a local fake Anthropic upstream with
+four synthetic Claude OAuth credentials and a disposable configuration. It needs
+`python3` and `openssl`.
+
+```sh
+python3 -I fork/soonest-reset/contract.py \
+  --binary ./cli-proxy-api \
+  --workdir dev-temp/contract-run \
+  --report dev-temp/contract-run.json
+```
+
+Exit code 0 means every check passed, 1 means a check failed and 2 means a setup
+error.
+
+The binary runs with a minimal environment, a `HOME` inside the work folder, no
+`.env`, and `SSL_CERT_FILE` pointing at a throwaway test CA. All outbound traffic
+goes to a local CONNECT proxy, which serves `api.anthropic.com` from the fake and
+refuses every other host. Claude OAuth credentials always connect to
+`api.anthropic.com`, so the fake intercepts TLS with that CA. No real credential,
+account or model request is involved. The report lists the refused outbound
+attempts, such as version checks.
+
+The checks, in two runs of the binary:
+
+- Without session affinity, with `soonest-reset` in the config file. Discovery
+  reaches each top-tier credential once. New requests, streaming and not, go to
+  the earliest weekly reset although another credential has the earliest 5-hour
+  reset. A 429 on that credential fails over to the next soonest in the same
+  request, and the blocked credential stays skipped. A switch to `round-robin`
+  through v8 management rotates the available credentials, and a config file
+  edit back to `soonest-reset` routes to the soonest available one again. The
+  lower priority tier is never used.
+- With session affinity. Discovery reaches each credential once, new sessions go
+  to the earliest weekly reset, and a session bound during discovery stays on
+  its credential.
+
+Stock v8.1.0 passes 7 of the 11 checks, because it treats `soonest-reset` as
+round-robin. The patched build passes all 11. Weekly rollover and the probe
+bounds need a controllable clock, so the unit tests from the PR cover them.
+
+## Weekly replay
+
+`replay.sh` replays the series onto a new official tag. It never pushes,
+publishes, builds images or deploys. Use a Go toolchain at least as new as the
+tag's `go.mod` requires.
+
+```sh
+GOPATH="$HOME/dev-tools/gopath" fork/soonest-reset/replay.sh \
+  --onto v8.1.1 \
+  --series v8.1.0..feat/soonest-reset-routing \
+  --go ~/dev-tools/go-1.26.10/go/bin/go
+```
+
+`GOPATH` is optional. It keeps the module cache with the other development
+tools instead of in `~/go`.
+
+It stops at the first failure:
+
+1. It checks that the tag is a published, non-prerelease GitHub release of
+   router-for-me/CLIProxyAPI and that the local tag matches the upstream remote.
+2. It builds the stock release and runs the contract on it. Exit 10 means the
+   stock release passes. Retire the patch and use the official release.
+3. It cherry-picks the series onto the tag as `feat/soonest-reset-routing-<tag>`.
+   Exit 3 means a conflict.
+4. It checks gofmt, builds, and runs `go test ./...` (`--quick` tests only the
+   changed packages). Exit 4 means a failure.
+5. It runs the contract on the patched build. Exit 5 means a failure.
+
+Exit 0 leaves a local branch ready for review and the binary under
+`dev-temp/replay/<tag>-<time>/`. The next week, pass the new branch as the
+series, for example `--series v8.1.1..feat/soonest-reset-routing-v8.1.1`.
+
+On a conflict, resolve it by hand on a new branch from the tag. Keep the import
+commit equal to the PR diff, put any compatibility change in its own commit, and
+run the contract again.
+
+## Retirement rule
+
+The contract decides. When the stock build of an official stable release passes
+every check, the patch is no longer needed, whatever the upstream design looks
+like. Until then, keep replaying.
+
+## Known issues outside the patch
+
+- `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure`
+  in `internal/runtime/executor` is flaky upstream. It failed 6 of 30 runs on
+  stock v8.1.0. A full `go test ./...` can fail on it, so rerun before treating
+  a replay as broken.
+- `TestInPlaceByteWritesAreReviewed` in `internal/util` scans every Go file
+  under the checkout, including `dev-temp/`. A worktree left in `dev-temp/` makes
+  it fail, so `replay.sh` removes its worktrees when it succeeds.

@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Black-box contract check for routing.strategy soonest-reset.
+
+Runs a built cli-proxy-api binary against a local fake Anthropic upstream with
+synthetic Claude OAuth credentials and a disposable configuration. Nothing
+leaves the machine: the binary gets a minimal environment, trusts only a
+throwaway test CA, sends every outbound connection to a local proxy, and that
+proxy answers only api.anthropic.com, from the fake upstream.
+
+Exit codes: 0 when every check passes, 1 when a check fails, 2 on a harness or
+setup error.
+"""
+
+import argparse
+import datetime
+import http.server
+import json
+import os
+import re
+import signal
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ANTHROPIC_HOST = "api.anthropic.com"
+HOUR = 3600
+CLIENT_KEY = "contract-client-key"
+MANAGEMENT_KEY = "contract-management-key"
+
+
+class HarnessError(Exception):
+    pass
+
+
+class Upstream:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.accounts = {}
+        self.calls = []
+        self.blocked = []
+        self.unexpected = []
+
+    def add(self, name, token, weekly_in, five_hour_in):
+        now = int(time.time())
+        self.accounts[token] = {
+            "name": name,
+            "weekly_reset": now + weekly_in,
+            "five_hour_reset": now + five_hour_in,
+            "reject_five_hour": False,
+        }
+
+    def reset_state(self):
+        with self.lock:
+            for account in self.accounts.values():
+                account["reject_five_hour"] = False
+            self.calls.clear()
+
+    def reject_five_hour(self, name):
+        with self.lock:
+            for account in self.accounts.values():
+                if account["name"] == name:
+                    account["reject_five_hour"] = True
+
+    def mark(self):
+        with self.lock:
+            return len(self.calls)
+
+    def since(self, mark):
+        with self.lock:
+            return list(self.calls[mark:])
+
+    def lookup(self, token):
+        with self.lock:
+            account = self.accounts.get(token)
+            return dict(account) if account else None
+
+    def record_call(self, entry):
+        with self.lock:
+            self.calls.append(entry)
+
+    def record_blocked(self, what):
+        with self.lock:
+            self.blocked.append(what)
+
+    def record_unexpected(self, what):
+        with self.lock:
+            self.unexpected.append(what)
+
+
+def ratelimit_headers(account, rejected):
+    five_hour_status = "rejected" if rejected else "allowed"
+    return {
+        "anthropic-ratelimit-unified-status": "rejected" if rejected else "allowed",
+        "anthropic-ratelimit-unified-5h-status": five_hour_status,
+        "anthropic-ratelimit-unified-5h-reset": str(account["five_hour_reset"]),
+        "anthropic-ratelimit-unified-5h-utilization": "1.0" if rejected else "0.2",
+        "anthropic-ratelimit-unified-7d-status": "allowed",
+        "anthropic-ratelimit-unified-7d-reset": str(account["weekly_reset"]),
+        "anthropic-ratelimit-unified-7d-utilization": "0.5",
+        "anthropic-ratelimit-unified-representative-claim": "five_hour",
+        "anthropic-ratelimit-unified-reset": str(account["five_hour_reset"]),
+        "anthropic-ratelimit-unified-overage-status": "rejected",
+    }
+
+
+def sse_body(model, message_id):
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def read_body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks = []
+            while True:
+                size = int(self.rfile.readline().strip().split(b";")[0], 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline()
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def reply(self, status, headers, body):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        upstream = self.server.upstream
+        token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        account = upstream.lookup(token)
+        if self.path.split("?", 1)[0] == "/api/oauth/profile" and account is not None:
+            name = account["name"]
+            profile = {
+                "account": {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"contract-account-{name}")), "email": f"synthetic-{name}@example.invalid"},
+                "organization": {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"contract-org-{name}")), "name": f"synthetic-{name}"},
+            }
+            self.reply(200, {"Content-Type": "application/json"}, json.dumps(profile).encode())
+            return
+        upstream.record_unexpected(f"GET {self.path}")
+        self.reply(404, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"not_found_error","message":"not found"}}')
+
+    def do_POST(self):
+        upstream = self.server.upstream
+        body = self.read_body()
+        path = self.path.split("?", 1)[0]
+        if path != "/v1/messages":
+            upstream.record_unexpected(f"POST {self.path}")
+            self.reply(404, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"not_found_error","message":"not found"}}')
+            return
+        if self.headers.get("Content-Encoding"):
+            upstream.record_unexpected(f"compressed request body: {self.headers.get('Content-Encoding')}")
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError:
+            payload = {}
+        stream = bool(payload.get("stream"))
+        model = str(payload.get("model") or "claude")
+        token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        account = upstream.lookup(token)
+        if account is None:
+            upstream.record_unexpected("request with an unknown credential")
+            self.reply(401, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
+            return
+        rejected = account["reject_five_hour"]
+        upstream.record_call({"account": account["name"], "stream": stream, "status": 429 if rejected else 200})
+        headers = ratelimit_headers(account, rejected)
+        headers["request-id"] = "req_contract_" + uuid.uuid4().hex[:12]
+        if rejected:
+            headers["Content-Type"] = "application/json"
+            headers["retry-after"] = str(max(1, account["five_hour_reset"] - int(time.time())))
+            self.reply(429, headers, b'{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}')
+            return
+        message_id = "msg_contract_" + uuid.uuid4().hex[:12]
+        if stream:
+            headers["Content-Type"] = "text/event-stream"
+            self.reply(200, headers, sse_body(model, message_id))
+            return
+        headers["Content-Type"] = "application/json"
+        message = {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+        self.reply(200, headers, json.dumps(message).encode())
+
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def refuse(self):
+        self.server.upstream.record_blocked(f"{self.command} {self.path}")
+        self.send_response(403)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self.close_connection = True
+
+    def do_CONNECT(self):
+        if self.path != f"{ANTHROPIC_HOST}:443":
+            self.refuse()
+            return
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        try:
+            tls = self.server.tls_context.wrap_socket(self.connection, server_side=True)
+        except (ssl.SSLError, OSError) as err:
+            self.server.upstream.record_blocked(f"TLS handshake for {self.path} failed: {err}")
+            self.close_connection = True
+            return
+        try:
+            FakeAnthropicHandler(tls, self.client_address, self.server)
+        except (ssl.SSLError, OSError):
+            pass
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+        self.close_connection = True
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = refuse
+
+
+class ProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def run(cmd, cwd):
+    result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        raise HarnessError(f"{' '.join(cmd)} failed: {result.stdout}")
+
+
+def make_certificates(directory):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "leaf.ext"), "w") as ext:
+        ext.write(f"subjectAltName=DNS:{ANTHROPIC_HOST}\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
+    run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=soonest-reset contract test CA",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"], directory)
+    run(["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={ANTHROPIC_HOST}"], directory)
+    run(["openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+         "-out", "leaf.pem", "-days", "2", "-sha256", "-extfile", "leaf.ext"], directory)
+    return os.path.join(directory, "ca.pem"), os.path.join(directory, "leaf.pem"), os.path.join(directory, "leaf.key")
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+ACCOUNTS = [
+    # name, priority, weekly reset in, five-hour reset in
+    ("a", 10, 72 * HOUR, 1 * HOUR),
+    ("b", 10, 24 * HOUR, 4 * HOUR),
+    ("c", 10, 48 * HOUR, 2 * HOUR),
+    ("z", 0, 1 * HOUR, HOUR // 2),
+]
+
+
+def write_auth_files(auth_dir):
+    os.makedirs(auth_dir, exist_ok=True)
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    refreshed = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for name, priority, _, _ in ACCOUNTS:
+        record = {
+            "type": "claude",
+            "email": f"synthetic-{name}@example.invalid",
+            "access_token": f"sk-ant-oat01-contract-synthetic-{name}",
+            "refresh_token": f"sk-ant-ort01-contract-synthetic-{name}",
+            "expired": expires,
+            "last_refresh": refreshed,
+            "priority": priority,
+        }
+        with open(os.path.join(auth_dir, f"claude-synthetic-{name}.json"), "w") as handle:
+            json.dump(record, handle, indent=2)
+
+
+def write_config(path, port, proxy_port, auth_dir, strategy, session_affinity):
+    text = f"""config-version: 8
+server:
+  host: "127.0.0.1"
+  port: {port}
+  discovery:
+    enabled: false
+  kv-store:
+    disabled: true
+management:
+  allow-remote: false
+  secret-key: "{MANAGEMENT_KEY}"
+  disable-control-panel: true
+  disable-auto-update-panel: true
+access:
+  api-keys:
+    - "{CLIENT_KEY}"
+routing:
+  strategy: "{strategy}"
+  session-affinity: {"true" if session_affinity else "false"}
+  retry:
+    request-retry: 1
+    max-retry-credentials: 0
+    max-retry-interval: 0
+requests:
+  proxy-url: "http://127.0.0.1:{proxy_port}"
+oauth:
+  auth-dir: "{auth_dir}"
+observability:
+  logs:
+    debug: true
+    logging-to-file: false
+  usage:
+    usage-statistics-enabled: false
+"""
+    with open(path, "w") as handle:
+        handle.write(text)
+
+
+def set_config_strategy(path, strategy):
+    with open(path) as handle:
+        text = handle.read()
+    updated, count = re.subn(r"(?m)^(\s+strategy:\s*).*$", lambda m: m.group(1) + f'"{strategy}"', text)
+    if count != 1:
+        raise HarnessError(f"expected one routing strategy line in {path}, found {count}")
+    with open(path, "w") as handle:
+        handle.write(updated)
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_call(method, url, body=None, headers=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with OPENER.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+
+class Proxy:
+    def __init__(self, binary, workdir, port, env):
+        self.binary = binary
+        self.workdir = workdir
+        self.port = port
+        self.env = env
+        self.process = None
+        self.log_path = os.path.join(workdir, "proxy.log")
+        self.base = f"http://127.0.0.1:{port}"
+
+    def start(self, config_path):
+        self.log_handle = open(self.log_path, "a")
+        self.process = subprocess.Popen(
+            [self.binary, "--config", config_path, "--local-model", "--no-browser"],
+            cwd=self.workdir, env=self.env, stdout=self.log_handle, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+
+    def stop(self):
+        if self.process is None:
+            return
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=5)
+        self.process = None
+        self.log_handle.close()
+
+    def log_text(self):
+        with open(self.log_path, errors="replace") as handle:
+            return handle.read()
+
+    def wait_ready(self, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.process.poll() is not None:
+                raise HarnessError(f"proxy exited with code {self.process.returncode}; see {self.log_path}")
+            try:
+                status, body = http_call("GET", self.base + "/v1/models", headers={"Authorization": f"Bearer {CLIENT_KEY}"}, timeout=5)
+            except OSError:
+                status, body = 0, b""
+            if status == 200:
+                ids = [item.get("id", "") for item in json.loads(body).get("data", [])]
+                claude = [model for model in ids if model.startswith("claude-")]
+                if claude:
+                    sonnet = [model for model in claude if "sonnet" in model]
+                    return (sonnet or claude)[0]
+            time.sleep(0.25)
+        raise HarnessError(f"proxy did not list Claude models within {timeout}s; see {self.log_path}")
+
+    def wait_for_log(self, needle, previous_count, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.log_text().count(needle) > previous_count:
+                return
+            time.sleep(0.2)
+        raise HarnessError(f"log line {needle!r} did not appear within {timeout}s; see {self.log_path}")
+
+
+class Contract:
+    def __init__(self, upstream, proxy, model):
+        self.upstream = upstream
+        self.proxy = proxy
+        self.model = model
+        self.results = []
+
+    def send(self, stream, session=None):
+        headers = {"Authorization": f"Bearer {CLIENT_KEY}", "anthropic-version": "2023-06-01"}
+        if session:
+            headers["X-Session-ID"] = session
+        body = {"model": self.model, "max_tokens": 16, "stream": stream,
+                "messages": [{"role": "user", "content": f"contract request {uuid.uuid4().hex}"}]}
+        mark = self.upstream.mark()
+        status, payload = http_call("POST", self.proxy.base + "/v1/messages", body=body, headers=headers)
+        calls = self.upstream.since(mark)
+        complete = status == 200 and ((b"message_stop" in payload) if stream else (b'"type":"message"' in payload.replace(b" ", b"")))
+        return {"status": status, "complete": complete, "stream": stream, "accounts": [call["account"] for call in calls]}
+
+    def check(self, name, passed, detail):
+        self.results.append({"check": name, "passed": bool(passed), "detail": detail})
+        print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}", flush=True)
+
+
+def served(responses):
+    return [response["accounts"][-1] if response["accounts"] else None for response in responses]
+
+
+def all_complete(responses):
+    return all(response["complete"] for response in responses)
+
+
+def run_without_affinity(contract, upstream, proxy, config_path):
+    discovery = [contract.send(stream) for stream in (False, True, False)]
+    first = served(discovery)
+    contract.check("discovery reaches each top-tier account once", all_complete(discovery) and sorted(first) == ["a", "b", "c"],
+                   f"served {first}")
+
+    steady = [contract.send(stream) for stream in (False, True, False, True)]
+    contract.check("new requests go to the earliest weekly reset, not the earliest 5-hour reset",
+                   all_complete(steady) and served(steady) == ["b"] * 4, f"served {served(steady)}, expected b for all")
+
+    upstream.reject_five_hour("b")
+    failover = contract.send(False)
+    contract.check("a quota-blocked soonest account fails over to the next soonest in the same request",
+                   failover["complete"] and failover["accounts"] == ["b", "c"], f"upstream calls {failover['accounts']}, client status {failover['status']}")
+    after = [contract.send(stream) for stream in (True, False)]
+    contract.check("the blocked account stays skipped while cooling down", all_complete(after) and served(after) == ["c", "c"],
+                   f"served {served(after)}")
+
+    reloads = proxy.log_text().count("config successfully reloaded")
+    status, body = http_call("PATCH", proxy.base + "/v8/management/config", body={"routing": {"strategy": "round-robin"}},
+                             headers={"Authorization": f"Bearer {MANAGEMENT_KEY}"})
+    if status != 200:
+        raise HarnessError(f"v8 management PATCH returned {status}: {body[:300]!r}")
+    proxy.wait_for_log("config successfully reloaded", reloads)
+    time.sleep(1.5)
+    rotation = [contract.send(stream) for stream in (False, True, False, True)]
+    contract.check("v8 management switch to round-robin rotates the available accounts",
+                   all_complete(rotation) and set(served(rotation)) == {"a", "c"}, f"served {served(rotation)}")
+
+    reloads = proxy.log_text().count("config successfully reloaded")
+    set_config_strategy(config_path, "soonest-reset")
+    proxy.wait_for_log("config successfully reloaded", reloads)
+    time.sleep(1.5)
+    back = [contract.send(stream) for stream in (False, True, False)]
+    contract.check("config file hot reload back to soonest-reset routes to the soonest available account",
+                   all_complete(back) and served(back) == ["c", "c", "c"], f"served {served(back)}")
+
+    contract.check("a lower priority tier is never used while the top tier is available",
+                   "z" not in [call["account"] for call in upstream.since(0)], "account z received no requests")
+
+
+def run_with_affinity(contract, upstream):
+    discovery = [contract.send(False), contract.send(True), contract.send(False, session="contract-old-session")]
+    first = served(discovery)
+    bound = first[-1]
+    contract.check("with session affinity, discovery reaches each top-tier account once",
+                   all_complete(discovery) and sorted(first) == ["a", "b", "c"], f"served {first}")
+
+    steady = [contract.send(stream) for stream in (False, True, False, True)]
+    contract.check("with session affinity, new sessions go to the earliest weekly reset",
+                   all_complete(steady) and served(steady) == ["b"] * 4, f"served {served(steady)}, expected b for all")
+
+    kept = [contract.send(True, session="contract-old-session"), contract.send(False, session="contract-old-session")]
+    contract.check("an existing session binding stays on its account", all_complete(kept) and served(kept) == [bound, bound],
+                   f"session bound to {bound} was served by {served(kept)}")
+    contract.check("with session affinity, a lower priority tier is never used",
+                   "z" not in [call["account"] for call in upstream.since(0)], "account z received no requests")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", required=True, help="path to the cli-proxy-api binary to test")
+    parser.add_argument("--workdir", required=True, help="new or empty disposable directory for this run")
+    parser.add_argument("--report", help="write the check results as JSON to this file")
+    args = parser.parse_args()
+
+    binary = os.path.abspath(args.binary)
+    workdir = os.path.abspath(args.workdir)
+    if os.path.exists(workdir) and os.listdir(workdir):
+        print(f"harness error: {workdir} is not empty", file=sys.stderr)
+        return 2
+    os.makedirs(workdir, exist_ok=True)
+
+    upstream = Upstream()
+    for name, _, weekly_in, five_hour_in in ACCOUNTS:
+        upstream.add(name, f"sk-ant-oat01-contract-synthetic-{name}", weekly_in, five_hour_in)
+
+    proxy_server = None
+    proxy = None
+    results = []
+    code = 2
+    try:
+        ca_file, leaf_file, leaf_key = make_certificates(os.path.join(workdir, "certs"))
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(leaf_file, leaf_key)
+        tls_context.set_alpn_protocols(["http/1.1"])
+        proxy_server = ProxyServer(("127.0.0.1", 0), ProxyHandler)
+        proxy_server.upstream = upstream
+        proxy_server.tls_context = tls_context
+        proxy_port = proxy_server.server_address[1]
+        threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+
+        empty_cert_dir = os.path.join(workdir, "certs", "empty")
+        home = os.path.join(workdir, "home")
+        os.makedirs(empty_cert_dir, exist_ok=True)
+        os.makedirs(home, exist_ok=True)
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": home,
+            "TZ": "UTC",
+            "LANG": "C.UTF-8",
+            "SSL_CERT_FILE": ca_file,
+            "SSL_CERT_DIR": empty_cert_dir,
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+            "ALL_PROXY": proxy_url,
+            "NO_PROXY": "127.0.0.1,localhost",
+        }
+
+        for label, affinity in (("without session affinity", False), ("with session affinity", True)):
+            print(f"== run {label}", flush=True)
+            run_dir = os.path.join(workdir, "affinity" if affinity else "plain")
+            auth_dir = os.path.join(run_dir, "auths")
+            os.makedirs(run_dir)
+            write_auth_files(auth_dir)
+            config_path = os.path.join(run_dir, "config.yaml")
+            port = free_port()
+            write_config(config_path, port, proxy_port, auth_dir, "soonest-reset", affinity)
+            upstream.reset_state()
+            proxy = Proxy(binary, run_dir, port, env)
+            proxy.start(config_path)
+            model = proxy.wait_ready()
+            contract = Contract(upstream, proxy, model)
+            if affinity:
+                run_with_affinity(contract, upstream)
+            else:
+                run_without_affinity(contract, upstream, proxy, config_path)
+            results.extend(contract.results)
+            proxy.stop()
+            proxy = None
+        code = 0 if all(result["passed"] for result in results) else 1
+    except HarnessError as err:
+        print(f"harness error: {err}", file=sys.stderr)
+        code = 2
+    finally:
+        if proxy is not None:
+            proxy.stop()
+        if proxy_server is not None:
+            proxy_server.shutdown()
+            proxy_server.server_close()
+
+    if upstream.blocked:
+        print(f"note: refused outbound attempts: {sorted(set(upstream.blocked))}", flush=True)
+    if upstream.unexpected:
+        print(f"note: unexpected upstream requests: {sorted(set(upstream.unexpected))}", flush=True)
+    summary = {"binary": binary, "exit_code": code, "checks": results,
+               "refused_outbound": sorted(set(upstream.blocked)), "unexpected_upstream": sorted(set(upstream.unexpected))}
+    if args.report:
+        with open(args.report, "w") as handle:
+            json.dump(summary, handle, indent=2)
+    passed = sum(1 for result in results if result["passed"])
+    print(f"result: {passed}/{len(results)} checks passed, exit {code}", flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
