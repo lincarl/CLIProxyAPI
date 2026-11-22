@@ -44,6 +44,8 @@ type SoonestResetSelector struct {
 	// probes records, per credential ID, that its probe for an unknown weekly reset was
 	// spent, with the weekly-window rollover last probed for, per window.
 	probes map[string]map[quotaWindowID]time.Time
+	// weekly records, per Claude credential ID, the last weekly reset it reported.
+	weekly map[string]rememberedWeeklyReset
 }
 
 // maxSoonestResetProbeEntries bounds the probe record. Records of removed credentials are
@@ -65,14 +67,16 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 	return s.pickReserving(rotationKey(provider, model), available, now, !quotaObservationSkipped(ctx)), nil
 }
 
-// InvalidateAuth forgets the probe record of a removed credential. The rotation needs no
-// cleanup: it resumes after the ID picked last whether or not that credential remains.
+// InvalidateAuth forgets the probe record and the remembered weekly reset of a removed
+// credential. The rotation needs no cleanup: it resumes after the ID picked last whether
+// or not that credential remains.
 func (s *SoonestResetSelector) InvalidateAuth(authID string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	delete(s.probes, authID)
+	delete(s.weekly, authID)
 	s.mu.Unlock()
 }
 
@@ -86,17 +90,14 @@ func (s *SoonestResetSelector) pick(key string, auths []*Auth, now time.Time) *A
 // key: the first one ordered after the ID picked last, wrapping around. Candidates arrive
 // sorted by ID.
 func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time.Time, reserveProbe bool) *Auth {
-	// Snapshots are read before taking the lock; only the probe record and the rotation
-	// are shared state.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	windows := make([]quotaWindows, len(auths))
 	for i, candidate := range auths {
 		if candidate != nil {
-			windows[i] = observedQuotaWindows(candidate.Provider, candidate.Quota.Signals, candidate.Quota.ObservedAt, now)
+			windows[i] = observedQuotaWindows(candidate.Provider, s.rankingSignalsLocked(candidate), candidate.Quota.ObservedAt, now)
 		}
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	full := len(s.probes) >= maxSoonestResetProbeEntries
 	ranks := make([]soonestResetRank, len(auths))
 	best := -1
