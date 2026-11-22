@@ -19,9 +19,12 @@ The series sits on an official stable tag, oldest commit first.
 4. `fix(routing): keep token counts from spending soonest-reset discovery`.
 5. `fix(routing): keep a Claude weekly reset through a Retry-After-only answer`.
 6. `chore(fork): cover token counts and Retry-After-only 429s in the contract`.
+7. `fix(routing): retain the Claude weekly reset where answers are observed`.
+8. `chore(fork): cover a sticky Retry-After-only 429 in the contract`.
 
-Commits 2, 4 and 5 are fork fixes on top of the import. Commits 4 and 5 fix
-two routing blockers that a review of real Claude traffic found in the PR.
+Commits 2, 4, 5 and 7 are fork fixes on top of the import. Commits 4, 5 and 7
+fix routing blockers that reviews of real Claude traffic found. Commit 7
+replaces the selector cache that commit 5 added.
 
 A newer head of PR #7206 is a candidate for review, not an automatic source.
 Re-pin it only after reviewing the new diff, and keep the import commit equal to
@@ -62,10 +65,13 @@ headers that come back. Bounds:
 - Token counts (`/v1/messages/count_tokens`) are ranked like messages but never
   spend a probe, because the proxy does not record their headers.
 - Each answer replaces the stored headers, so a Claude 429 with only
-  `Retry-After` would erase a known weekly reset. The selector remembers the
-  last weekly reset each Claude credential reported and ranks by it until an
-  answer reports a new one. The memory holds at most 4096 credentials and is
-  dropped when a credential is removed.
+  `Retry-After` would erase a known weekly reset. The proxy therefore keeps the
+  last valid weekly reset of each Claude credential separately, set wherever it
+  accepts an answer's headers, for sticky and fresh requests alike. A sparse
+  answer does not renew it, an older one never replaces a newer one, and it is
+  ignored once the credential belongs to another account (a different account
+  UUID or email). soonest-reset ranks by it only while the stored headers carry
+  no weekly reset.
 - When a known weekly reset passes, the credential is probed once more for that
   rollover. Rollovers less than half a window apart (3.5 days for Claude) count
   as one.
@@ -109,7 +115,7 @@ refuses every other host. Claude OAuth credentials always connect to
 account or model request is involved. The report lists the refused outbound
 attempts, such as version checks.
 
-The checks, in four runs of the binary:
+The checks, in five runs of the binary:
 
 - Without session affinity, with `soonest-reset` in the config file. Discovery
   reaches each top-tier credential once. New requests, streaming and not, go to
@@ -130,11 +136,17 @@ The checks, in four runs of the binary:
   cools down, and the harness waits until v8 management reports the cooldown
   over. The credential then gets the next request by its last known reset and,
   once it reports a later reset, hands the traffic on.
+- With session affinity and a sticky Retry-After-only 429. c resets first and
+  is discovered last. Its next request is sticky and gets a 429 with only
+  `Retry-After`, which fails over in the same request. After the cooldown,
+  fresh sessions go to c again, and once c reports a later reset they follow
+  the real order.
 
-Stock v8.1.0 passes 8 of the 15 checks, because it treats `soonest-reset` as
-round-robin. The patched build passes all 15. The build without commits 4 and 5
-passes 13: the two blocker checks fail. Weekly rollover and the probe bounds
-need a controllable clock, so the unit tests from the PR cover them.
+Stock v8.1.0 passes 9 of the 19 checks, because it treats `soonest-reset` as
+round-robin. The patched build passes all 19. Without commit 7 it passes 17:
+the two sticky checks fail. Without commits 4, 5 and 7 it passed 13 of the
+first 15. Weekly rollover and the probe bounds need a controllable clock, so
+unit tests cover them.
 
 ## Weekly replay
 
@@ -184,8 +196,13 @@ like. Until then, keep replaying.
   no weekly reset back (a transport error, an error without quota headers, or
   a `Retry-After`-only 429), ranks as unknown until a restart or its removal.
   It still gets traffic when every known credential is cooling or used up.
-- The weekly-reset memory covers Claude only. Codex snapshots can lose their
+- The retained weekly reset covers Claude only. Codex snapshots can lose their
   windows the same way.
+- An account change is recognized by the account UUID or email in the
+  credential. A credential that carries neither cannot be told apart.
+- The probe record is kept per credential ID. A credential that changes account
+  keeps its spent probe, so the new account ranks as unknown until a restart or
+  its removal.
 - Reset timestamps are not checked against the window length. A malformed far
   future reset would rank a credential behind every credential with a sooner
   reset until it reports another one.
