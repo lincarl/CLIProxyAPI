@@ -57,11 +57,12 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 // ClearObservationSignals removes only passive observation data. It leaves
 // cooldown and scheduler state untouched.
 func (q *QuotaState) ClearObservationSignals() bool {
-	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero()) {
+	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero() && q.weeklyReset == (retainedWeeklyReset{})) {
 		return false
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
+	q.weeklyReset = retainedWeeklyReset{}
 	return true
 }
 
@@ -243,8 +244,12 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 
 // mergeQuotaObservation keeps the newest observation snapshot instead of
 // unioning signals captured at different times, so merging an older snapshot
-// can never resurrect a stale watermark.
+// can never resurrect a stale watermark. The retained Claude weekly reset is
+// kept by its own observation time, independently of which snapshot wins.
 func mergeQuotaObservation(target, source QuotaState) QuotaState {
+	if source.weeklyReset.observedAt.After(target.weeklyReset.observedAt) {
+		target.weeklyReset = source.weeklyReset
+	}
 	if source.ObservedAt.IsZero() || source.ObservedAt.Before(target.ObservedAt) {
 		return target
 	}
