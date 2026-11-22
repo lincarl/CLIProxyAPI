@@ -62,7 +62,7 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 		return nil, err
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
-	return s.pick(rotationKey(provider, model), available, now), nil
+	return s.pickReserving(rotationKey(provider, model), available, now, !quotaObservationSkipped(ctx)), nil
 }
 
 // InvalidateAuth forgets the probe record of a removed credential. The rotation needs no
@@ -76,10 +76,16 @@ func (s *SoonestResetSelector) InvalidateAuth(authID string) {
 	s.mu.Unlock()
 }
 
-// pick returns a candidate with the lowest soonest-reset rank at now, reserving its probe
-// when the pick is one. Equally ranked candidates take turns under key: the first one
-// ordered after the ID picked last, wrapping around. Candidates arrive sorted by ID.
 func (s *SoonestResetSelector) pick(key string, auths []*Auth, now time.Time) *Auth {
+	return s.pickReserving(key, auths, now, true)
+}
+
+// pickReserving returns a candidate with the lowest soonest-reset rank at now. When the
+// pick is a probe it is reserved only with reserveProbe, which a selection whose answer is
+// never observed (a token count) leaves unset. Equally ranked candidates take turns under
+// key: the first one ordered after the ID picked last, wrapping around. Candidates arrive
+// sorted by ID.
+func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time.Time, reserveProbe bool) *Auth {
 	// Snapshots are read before taking the lock; only the probe record and the rotation
 	// are shared state.
 	windows := make([]quotaWindows, len(auths))
@@ -120,7 +126,7 @@ func (s *SoonestResetSelector) pick(key string, auths []*Auth, now time.Time) *A
 	s.lastPicked = ensureRotationKey(s.lastPicked, key, defaultRotationKeys)
 	picked := tiedIndex[successorIndex(tied, s.lastPicked[key])]
 	s.lastPicked[key] = auths[picked].ID
-	if ranks[picked].class == soonestResetClassProbe {
+	if reserveProbe && ranks[picked].class == soonestResetClassProbe {
 		s.reserveProbeLocked(auths[picked].ID, windows[picked].rolledOver)
 	}
 	return auths[picked]
