@@ -51,22 +51,30 @@ class Upstream:
         now = int(time.time())
         self.accounts[token] = {
             "name": name,
+            "weekly_in": weekly_in,
             "weekly_reset": now + weekly_in,
             "five_hour_reset": now + five_hour_in,
             "reject_five_hour": False,
+            "sparse_429": False,
         }
 
     def reset_state(self):
         with self.lock:
+            now = int(time.time())
             for account in self.accounts.values():
                 account["reject_five_hour"] = False
+                account["sparse_429"] = False
+                account["weekly_reset"] = now + account["weekly_in"]
             self.calls.clear()
 
-    def reject_five_hour(self, name):
+    def update(self, name, **fields):
         with self.lock:
             for account in self.accounts.values():
                 if account["name"] == name:
-                    account["reject_five_hour"] = True
+                    account.update(fields)
+
+    def reject_five_hour(self, name):
+        self.update(name, reject_five_hour=True)
 
     def mark(self):
         with self.lock:
@@ -169,6 +177,18 @@ class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
         upstream = self.server.upstream
         body = self.read_body()
         path = self.path.split("?", 1)[0]
+        if path == "/v1/messages/count_tokens":
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            account = upstream.lookup(token)
+            if account is None:
+                upstream.record_unexpected("token count with an unknown credential")
+                self.reply(401, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
+                return
+            upstream.record_call({"kind": "count", "account": account["name"], "stream": False, "status": 200})
+            headers = ratelimit_headers(account, False)
+            headers["Content-Type"] = "application/json"
+            self.reply(200, headers, b'{"input_tokens":12}')
+            return
         if path != "/v1/messages":
             upstream.record_unexpected(f"POST {self.path}")
             self.reply(404, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"not_found_error","message":"not found"}}')
@@ -187,8 +207,13 @@ class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
             upstream.record_unexpected("request with an unknown credential")
             self.reply(401, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
             return
+        if account["sparse_429"]:
+            upstream.record_call({"kind": "message", "account": account["name"], "stream": stream, "status": 429})
+            self.reply(429, {"Content-Type": "application/json", "retry-after": "1"},
+                       b'{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited. Please try again later."}}')
+            return
         rejected = account["reject_five_hour"]
-        upstream.record_call({"account": account["name"], "stream": stream, "status": 429 if rejected else 200})
+        upstream.record_call({"kind": "message", "account": account["name"], "stream": stream, "status": 429 if rejected else 200})
         headers = ratelimit_headers(account, rejected)
         headers["request-id"] = "req_contract_" + uuid.uuid4().hex[:12]
         if rejected:
@@ -420,6 +445,23 @@ class Proxy:
             time.sleep(0.25)
         raise HarnessError(f"proxy did not list Claude models within {timeout}s; see {self.log_path}")
 
+    def cooldowns(self, account):
+        status, body = http_call("GET", self.base + "/v8/management/credentials", headers={"Authorization": f"Bearer {MANAGEMENT_KEY}"})
+        if status != 200:
+            raise HarnessError(f"v8 management credentials returned {status}: {body[:300]!r}")
+        for entry in json.loads(body).get("files", []):
+            if entry.get("name") == f"claude-synthetic-{account}.json":
+                return entry.get("cooldowns") or []
+        raise HarnessError(f"credential claude-synthetic-{account}.json is not listed")
+
+    def wait_until_cooled_down(self, account, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.cooldowns(account):
+                return
+            time.sleep(0.5)
+        raise HarnessError(f"account {account} was still cooling down after {timeout}s")
+
     def wait_for_log(self, needle, previous_count, timeout=30):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -444,9 +486,17 @@ class Contract:
                 "messages": [{"role": "user", "content": f"contract request {uuid.uuid4().hex}"}]}
         mark = self.upstream.mark()
         status, payload = http_call("POST", self.proxy.base + "/v1/messages", body=body, headers=headers)
-        calls = self.upstream.since(mark)
+        calls = [call for call in self.upstream.since(mark) if call["kind"] == "message"]
         complete = status == 200 and ((b"message_stop" in payload) if stream else (b'"type":"message"' in payload.replace(b" ", b"")))
         return {"status": status, "complete": complete, "stream": stream, "accounts": [call["account"] for call in calls]}
+
+    def count(self):
+        headers = {"Authorization": f"Bearer {CLIENT_KEY}", "anthropic-version": "2023-06-01"}
+        body = {"model": self.model, "messages": [{"role": "user", "content": f"contract count {uuid.uuid4().hex}"}]}
+        mark = self.upstream.mark()
+        status, payload = http_call("POST", self.proxy.base + "/v1/messages/count_tokens", body=body, headers=headers)
+        calls = [call for call in self.upstream.since(mark) if call["kind"] == "count"]
+        return {"status": status, "complete": status == 200 and b"input_tokens" in payload, "accounts": [call["account"] for call in calls]}
 
     def check(self, name, passed, detail):
         self.results.append({"check": name, "passed": bool(passed), "detail": detail})
@@ -520,6 +570,37 @@ def run_with_affinity(contract, upstream):
                    "z" not in [call["account"] for call in upstream.since(0)], "account z received no requests")
 
 
+def run_token_counts_first(contract, upstream):
+    counts = [contract.count() for _ in range(3)]
+    counted = [account for count in counts for account in count["accounts"]]
+    messages = [contract.send(stream) for stream in (False, True, False, True, False, True)]
+    got = served(messages)
+    contract.check("token counts before messages leave every top-tier account discoverable",
+                   all(count["complete"] for count in counts) and len(counted) == 3 and all_complete(messages)
+                   and sorted(got[:3]) == ["a", "b", "c"] and got[3:] == ["b", "b", "b"],
+                   f"token counts reached {counted}, then messages served {got}, expected a, b and c first and then b")
+
+
+def run_sparse_rate_limit(contract, upstream, proxy):
+    warm = [contract.send(stream) for stream in (False, True, False, True)]
+    contract.check("before the sparse 429, new requests go to the earliest weekly reset",
+                   all_complete(warm) and served(warm)[3] == "b", f"served {served(warm)}")
+
+    upstream.update("b", sparse_429=True)
+    failover = contract.send(False)
+    upstream.update("b", sparse_429=False, weekly_reset=int(time.time()) + 60 * HOUR)
+    cooling = proxy.cooldowns("b")
+    contract.check("a Retry-After-only 429 fails over in the same request and cools the account down",
+                   failover["complete"] and failover["accounts"] == ["b", "c"] and len(cooling) > 0,
+                   f"upstream calls {failover['accounts']}, client status {failover['status']}, cooldowns of b {cooling}")
+
+    proxy.wait_until_cooled_down("b")
+    after = [contract.send(stream) for stream in (False, True, False)]
+    contract.check("after its cooldown, the account is tried by its last known weekly reset and then ranked by the new one",
+                   all_complete(after) and served(after) == ["b", "c", "c"],
+                   f"served {served(after)}, expected b once (reset 24h) and then c once b reports 60h")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True, help="path to the cli-proxy-api binary to test")
@@ -571,9 +652,15 @@ def main():
             "NO_PROXY": "127.0.0.1,localhost",
         }
 
-        for label, affinity in (("without session affinity", False), ("with session affinity", True)):
+        runs = (
+            ("without session affinity", "plain", False, lambda c, u, p, cfg: run_without_affinity(c, u, p, cfg)),
+            ("with session affinity", "affinity", True, lambda c, u, p, cfg: run_with_affinity(c, u)),
+            ("with token counts before messages", "count-tokens", False, lambda c, u, p, cfg: run_token_counts_first(c, u)),
+            ("with a Retry-After-only 429", "sparse-429", False, lambda c, u, p, cfg: run_sparse_rate_limit(c, u, p)),
+        )
+        for label, folder, affinity, scenario in runs:
             print(f"== run {label}", flush=True)
-            run_dir = os.path.join(workdir, "affinity" if affinity else "plain")
+            run_dir = os.path.join(workdir, folder)
             auth_dir = os.path.join(run_dir, "auths")
             os.makedirs(run_dir)
             write_auth_files(auth_dir)
@@ -585,10 +672,7 @@ def main():
             proxy.start(config_path)
             model = proxy.wait_ready()
             contract = Contract(upstream, proxy, model)
-            if affinity:
-                run_with_affinity(contract, upstream)
-            else:
-                run_without_affinity(contract, upstream, proxy, config_path)
+            scenario(contract, upstream, proxy, config_path)
             results.extend(contract.results)
             proxy.stop()
             proxy = None
