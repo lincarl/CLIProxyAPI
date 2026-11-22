@@ -601,6 +601,31 @@ def run_sparse_rate_limit(contract, upstream, proxy):
                    f"served {served(after)}, expected b once (reset 24h) and then c once b reports 60h")
 
 
+def run_sticky_sparse_rate_limit(contract, upstream, proxy):
+    upstream.update("c", weekly_reset=int(time.time()) + 12 * HOUR)
+    discovery = [contract.send(False, session="contract-a"), contract.send(True, session="contract-b"), contract.send(False, session="contract-c")]
+    contract.check("with session affinity, the earliest-reset account c is discovered last",
+                   all_complete(discovery) and served(discovery) == ["a", "b", "c"], f"served {served(discovery)}")
+
+    upstream.update("c", sparse_429=True)
+    sticky = contract.send(False, session="contract-c")
+    upstream.update("c", sparse_429=False)
+    cooling = proxy.cooldowns("c")
+    contract.check("a sticky request answered by a Retry-After-only 429 fails over in the same request",
+                   sticky["complete"] and sticky["accounts"] == ["c", "b"] and len(cooling) > 0,
+                   f"upstream calls {sticky['accounts']}, client status {sticky['status']}, cooldowns of c {cooling}")
+
+    proxy.wait_until_cooled_down("c")
+    fresh = [contract.send(True, session="contract-fresh-1"), contract.send(False, session="contract-fresh-2")]
+    contract.check("after its cooldown, fresh sessions prefer c again by the weekly reset its sticky traffic reported",
+                   all_complete(fresh) and served(fresh) == ["c", "c"], f"served {served(fresh)}, expected c (12h)")
+
+    upstream.update("c", weekly_reset=int(time.time()) + 60 * HOUR)
+    later = [contract.send(False, session="contract-fresh-3"), contract.send(True, session="contract-fresh-4"), contract.send(False, session="contract-fresh-5")]
+    contract.check("fresh sessions then follow the weekly resets the accounts report",
+                   all_complete(later) and served(later) == ["c", "b", "b"], f"served {served(later)}, expected c once, then b (24h) once c reports 60h")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True, help="path to the cli-proxy-api binary to test")
@@ -657,6 +682,7 @@ def main():
             ("with session affinity", "affinity", True, lambda c, u, p, cfg: run_with_affinity(c, u)),
             ("with token counts before messages", "count-tokens", False, lambda c, u, p, cfg: run_token_counts_first(c, u)),
             ("with a Retry-After-only 429", "sparse-429", False, lambda c, u, p, cfg: run_sparse_rate_limit(c, u, p)),
+            ("with session affinity and a sticky Retry-After-only 429", "sticky-sparse-429", True, lambda c, u, p, cfg: run_sticky_sparse_rate_limit(c, u, p)),
         )
         for label, folder, affinity, scenario in runs:
             print(f"== run {label}", flush=True)
