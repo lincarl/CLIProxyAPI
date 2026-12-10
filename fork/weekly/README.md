@@ -98,18 +98,29 @@ arguments exit 2 and write nothing.
 ### How a stock contract failure is read
 
 The contract exits 1 when any check fails, which on its own does not show why.
-The builder reads the stock result as "the patch is still needed" only when
-the contract exits 1 and its report is well formed, agrees with the exit code,
-contains the known checks, lists no unexpected upstream requests, passes every
-check in `BASELINE_CHECKS` and fails at least one check in `SOONEST_CHECKS`.
-Stock releases route `soonest-reset` like round-robin, which passes the
-baseline checks and fails the ranking checks. Anything else, including a
-contract exit other than 0 or 1 (2 is a harness error), a failing `go test`
-and a failing build, is `stock-failed`. A stock build that passes both ranking
-checks but still fails the contract is also `stock-failed`, for a person to
-review. Both lanes reject a report that lists unexpected upstream requests,
-also when every check passed. Refused outbound connections, such as version
+Each check in its report carries a stable ID and the outcome the contract
+expects from a release without the patch (`stock_expected`, with a reason for
+each expected failure). The builder reads the stock result as "the patch is
+still needed" only when all of these hold:
+
+- the contract exits 1 and its report has exactly the fields of this format,
+  with distinct check IDs and names;
+- the report names the binary the lane built and agrees with the exit code;
+- it lists no unexpected upstream requests;
+- it contains the ranking checks `plain.earliest-weekly-reset` and
+  `affinity.earliest-weekly-reset`, both expected to fail without the patch;
+- every failed check is one the contract expects to fail without the patch.
+
+Anything else is `stock-failed`, including a contract exit other than 0 or 1
+(2 is a harness error), a failing `go test` and a failing build. A check that
+the contract expects to fail but that passes on stock does not stop the run.
+The receipt lists it under `contract.stock.unexpected_passes`. A stock build
+that passes every check stops with `stock-passes`, so a person decides whether
+the official image is enough. Refused outbound connections, such as version
 checks, are expected and allowed.
+
+The patched lane must pass every check, and the contract must report the same
+check IDs, names and expected outcomes as on stock.
 
 ## Output
 
@@ -214,9 +225,11 @@ for the two real failures and for crashes next to them.
 - When upstream changes its `Dockerfile`, the builder refuses until
   `runtime.Dockerfile` is reviewed against it and `UPSTREAM_DOCKERFILE_SHA256`
   is updated.
-- When a contract update renames a check in `BASELINE_CHECKS` or
-  `SOONEST_CHECKS`, the stock result is `stock-failed` until the lists are
-  updated.
+- The builder reads only the contract report format with check IDs and
+  expected stock outcomes, which `fork/soonest-reset/contract.py` writes from
+  routing branch commit `572ced825` on. A patch tip with an older contract
+  gives `stock-failed`. The report has no version field, so the builder
+  checks its exact set of fields instead.
 
 ## Tests
 
