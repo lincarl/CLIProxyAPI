@@ -8,7 +8,9 @@ throwaway test CA, sends every outbound connection to a local proxy, and that
 proxy answers only api.anthropic.com, from the fake upstream.
 
 Exit codes: 0 when every check passes, 1 when a check fails, 2 on a harness or
-setup error.
+setup error, including a timeout, a binary that is missing or exits, and a
+SIGINT, SIGTERM or SIGHUP to the harness. Each of these stops the proxy and
+writes the report, with the checks that ran before the error.
 """
 
 import argparse
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -37,6 +40,16 @@ MANAGEMENT_KEY = "contract-management-key"
 
 class HarnessError(Exception):
     pass
+
+
+class HarnessInterrupted(HarnessError):
+    pass
+
+
+def interrupt(signum, frame):
+    # Ignore repeats so that stopping the proxy is not interrupted in turn.
+    signal.signal(signum, signal.SIG_IGN)
+    raise HarnessInterrupted(f"interrupted by signal {signal.Signals(signum).name}")
 
 
 class Upstream:
@@ -423,6 +436,17 @@ class Proxy:
         self.process = None
         self.log_handle.close()
 
+    def exited(self, grace=2):
+        """Reports whether the proxy has exited, waiting up to grace seconds for an exit that
+        a broken connection may announce."""
+        if self.process is None:
+            return False
+        try:
+            self.process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
     def log_text(self):
         with open(self.log_path, errors="replace") as handle:
             return handle.read()
@@ -472,11 +496,11 @@ class Proxy:
 
 
 class Contract:
-    def __init__(self, upstream, proxy, model):
+    def __init__(self, upstream, proxy, model, results):
         self.upstream = upstream
         self.proxy = proxy
         self.model = model
-        self.results = []
+        self.results = results
 
     def send(self, stream, session=None):
         headers = {"Authorization": f"Bearer {CLIENT_KEY}", "anthropic-version": "2023-06-01"}
@@ -504,7 +528,10 @@ class Contract:
 
 
 def served(responses):
-    return [response["accounts"][-1] if response["accounts"] else None for response in responses]
+    """Returns the account each request reached, or its upstream attempts joined by ">" when it
+    made more than one, so that a check expecting one account per request also fails on an
+    extra attempt. Failover checks compare the attempts themselves."""
+    return [">".join(response["accounts"]) if response["accounts"] else None for response in responses]
 
 
 def all_complete(responses):
@@ -576,7 +603,7 @@ def run_token_counts_first(contract, upstream):
     messages = [contract.send(stream) for stream in (False, True, False, True, False, True)]
     got = served(messages)
     contract.check("token counts before messages leave every top-tier account discoverable",
-                   all(count["complete"] for count in counts) and len(counted) == 3 and all_complete(messages)
+                   all(count["complete"] and len(count["accounts"]) == 1 for count in counts) and all_complete(messages)
                    and sorted(got[:3]) == ["a", "b", "c"] and got[3:] == ["b", "b", "b"],
                    f"token counts reached {counted}, then messages served {got}, expected a, b and c first and then b")
 
@@ -632,22 +659,51 @@ def main():
     parser.add_argument("--workdir", required=True, help="new or empty disposable directory for this run")
     parser.add_argument("--report", help="write the check results as JSON to this file")
     args = parser.parse_args()
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupt)
 
     binary = os.path.abspath(args.binary)
     workdir = os.path.abspath(args.workdir)
-    if os.path.exists(workdir) and os.listdir(workdir):
-        print(f"harness error: {workdir} is not empty", file=sys.stderr)
-        return 2
-    os.makedirs(workdir, exist_ok=True)
-
     upstream = Upstream()
+    results = []
+    error = None
+    code = 2
+    try:
+        if os.path.exists(workdir) and os.listdir(workdir):
+            raise HarnessError(f"{workdir} is not empty")
+        os.makedirs(workdir, exist_ok=True)
+        code = run_all(binary, workdir, upstream, results)
+    except HarnessError as err:
+        error = str(err)
+    except Exception as err:
+        traceback.print_exc()
+        error = f"{type(err).__name__}: {err}"
+    if error is not None:
+        print(f"harness error: {error}", file=sys.stderr)
+        code = 2
+
+    if upstream.blocked:
+        print(f"note: refused outbound attempts: {sorted(set(upstream.blocked))}", flush=True)
+    if upstream.unexpected:
+        print(f"note: unexpected upstream requests: {sorted(set(upstream.unexpected))}", flush=True)
+    summary = {"binary": binary, "exit_code": code, "harness_error": error, "checks": results,
+               "refused_outbound": sorted(set(upstream.blocked)), "unexpected_upstream": sorted(set(upstream.unexpected))}
+    if args.report:
+        with open(args.report, "w") as handle:
+            json.dump(summary, handle, indent=2)
+    passed = sum(1 for result in results if result["passed"])
+    print(f"result: {passed}/{len(results)} checks passed, exit {code}", flush=True)
+    return code
+
+
+def run_all(binary, workdir, upstream, results):
+    """Runs every scenario and returns 0 or 1. Raises on a harness or setup error, after
+    stopping the proxy."""
     for name, _, weekly_in, five_hour_in in ACCOUNTS:
         upstream.add(name, f"sk-ant-oat01-contract-synthetic-{name}", weekly_in, five_hour_in)
 
     proxy_server = None
     proxy = None
-    results = []
-    code = 2
     try:
         ca_file, leaf_file, leaf_key = make_certificates(os.path.join(workdir, "certs"))
         tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -697,34 +753,22 @@ def main():
             proxy = Proxy(binary, run_dir, port, env)
             proxy.start(config_path)
             model = proxy.wait_ready()
-            contract = Contract(upstream, proxy, model)
-            scenario(contract, upstream, proxy, config_path)
-            results.extend(contract.results)
+            contract = Contract(upstream, proxy, model, results)
+            try:
+                scenario(contract, upstream, proxy, config_path)
+            except Exception as err:
+                if proxy.exited():
+                    raise HarnessError(f"proxy exited with code {proxy.process.returncode} during the run {label}; see {proxy.log_path}") from err
+                raise
             proxy.stop()
             proxy = None
-        code = 0 if all(result["passed"] for result in results) else 1
-    except HarnessError as err:
-        print(f"harness error: {err}", file=sys.stderr)
-        code = 2
+        return 0 if all(result["passed"] for result in results) else 1
     finally:
         if proxy is not None:
             proxy.stop()
         if proxy_server is not None:
             proxy_server.shutdown()
             proxy_server.server_close()
-
-    if upstream.blocked:
-        print(f"note: refused outbound attempts: {sorted(set(upstream.blocked))}", flush=True)
-    if upstream.unexpected:
-        print(f"note: unexpected upstream requests: {sorted(set(upstream.unexpected))}", flush=True)
-    summary = {"binary": binary, "exit_code": code, "checks": results,
-               "refused_outbound": sorted(set(upstream.blocked)), "unexpected_upstream": sorted(set(upstream.unexpected))}
-    if args.report:
-        with open(args.report, "w") as handle:
-            json.dump(summary, handle, indent=2)
-    passed = sum(1 for result in results if result["passed"])
-    print(f"result: {passed}/{len(results)} checks passed, exit {code}", flush=True)
-    return code
 
 
 if __name__ == "__main__":
