@@ -69,6 +69,8 @@ class Upstream:
             "five_hour_reset": now + five_hour_in,
             "reject_five_hour": False,
             "sparse_429": False,
+            "used_up": None,
+            "enforce_used_up": False,
         }
 
     def reset_state(self):
@@ -77,6 +79,8 @@ class Upstream:
             for account in self.accounts.values():
                 account["reject_five_hour"] = False
                 account["sparse_429"] = False
+                account["used_up"] = None
+                account["enforce_used_up"] = False
                 account["weekly_reset"] = now + account["weekly_in"]
             self.calls.clear()
 
@@ -116,16 +120,18 @@ class Upstream:
 
 
 def ratelimit_headers(account, rejected):
-    five_hour_status = "rejected" if rejected else "allowed"
+    """Returns the unified rate-limit headers of an answer. rejected marks the 5-hour window
+    used up; otherwise the account's used_up window ("5h" or "7d"), if any, is."""
+    used_up = "5h" if rejected else account["used_up"]
     return {
-        "anthropic-ratelimit-unified-status": "rejected" if rejected else "allowed",
-        "anthropic-ratelimit-unified-5h-status": five_hour_status,
+        "anthropic-ratelimit-unified-status": "rejected" if used_up else "allowed",
+        "anthropic-ratelimit-unified-5h-status": "rejected" if used_up == "5h" else "allowed",
         "anthropic-ratelimit-unified-5h-reset": str(account["five_hour_reset"]),
-        "anthropic-ratelimit-unified-5h-utilization": "1.0" if rejected else "0.2",
-        "anthropic-ratelimit-unified-7d-status": "allowed",
+        "anthropic-ratelimit-unified-5h-utilization": "1.0" if used_up == "5h" else "0.2",
+        "anthropic-ratelimit-unified-7d-status": "rejected" if used_up == "7d" else "allowed",
         "anthropic-ratelimit-unified-7d-reset": str(account["weekly_reset"]),
-        "anthropic-ratelimit-unified-7d-utilization": "0.5",
-        "anthropic-ratelimit-unified-representative-claim": "five_hour",
+        "anthropic-ratelimit-unified-7d-utilization": "1.0" if used_up == "7d" else "0.5",
+        "anthropic-ratelimit-unified-representative-claim": "seven_day" if used_up == "7d" else "five_hour",
         "anthropic-ratelimit-unified-reset": str(account["five_hour_reset"]),
         "anthropic-ratelimit-unified-overage-status": "rejected",
     }
@@ -226,12 +232,14 @@ class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
                        b'{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited. Please try again later."}}')
             return
         rejected = account["reject_five_hour"]
-        upstream.record_call({"kind": "message", "account": account["name"], "stream": stream, "status": 429 if rejected else 200})
+        refused = rejected or (account["used_up"] is not None and account["enforce_used_up"])
+        upstream.record_call({"kind": "message", "account": account["name"], "stream": stream, "status": 429 if refused else 200})
         headers = ratelimit_headers(account, rejected)
         headers["request-id"] = "req_contract_" + uuid.uuid4().hex[:12]
-        if rejected:
+        if refused:
+            reset = account["weekly_reset"] if account["used_up"] == "7d" and not rejected else account["five_hour_reset"]
             headers["Content-Type"] = "application/json"
-            headers["retry-after"] = str(max(1, account["five_hour_reset"] - int(time.time())))
+            headers["retry-after"] = str(max(1, reset - int(time.time())))
             self.reply(429, headers, b'{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}')
             return
         message_id = "msg_contract_" + uuid.uuid4().hex[:12]
@@ -341,7 +349,7 @@ def write_auth_files(auth_dir):
             json.dump(record, handle, indent=2)
 
 
-def write_config(path, port, proxy_port, auth_dir, strategy, session_affinity):
+def write_config(path, port, proxy_port, auth_dir, strategy, session_affinity, request_retry, max_retry_credentials):
     text = f"""config-version: 8
 server:
   host: "127.0.0.1"
@@ -362,8 +370,8 @@ routing:
   strategy: "{strategy}"
   session-affinity: {"true" if session_affinity else "false"}
   retry:
-    request-retry: 1
-    max-retry-credentials: 0
+    request-retry: {request_retry}
+    max-retry-credentials: {max_retry_credentials}
     max-retry-interval: 0
 requests:
   proxy-url: "http://127.0.0.1:{proxy_port}"
@@ -522,9 +530,33 @@ class Contract:
         calls = [call for call in self.upstream.since(mark) if call["kind"] == "count"]
         return {"status": status, "complete": status == 200 and b"input_tokens" in payload, "accounts": [call["account"] for call in calls]}
 
-    def check(self, name, passed, detail):
-        self.results.append({"check": name, "passed": bool(passed), "detail": detail})
-        print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}", flush=True)
+    def check(self, check_id, name, passed, detail):
+        if any(result["id"] == check_id for result in self.results):
+            raise HarnessError(f"check id {check_id} is used twice")
+        stock_failure = STOCK_FAILURES.get(check_id)
+        self.results.append({"id": check_id, "check": name, "passed": bool(passed), "detail": detail,
+                             "stock_expected": "fail" if stock_failure else "pass", "stock_failure_reason": stock_failure})
+        print(f"{'PASS' if passed else 'FAIL'}  {check_id}  {name}: {detail}", flush=True)
+
+
+ROUND_ROBIN = "stock releases route soonest-reset like round-robin, so the request goes to the next account in rotation, not the soonest reset"
+
+# Checks that a release without the patch fails, with the reason. Every other check passes
+# on such a release; a failure there means a broken build or harness, not missing support.
+STOCK_FAILURES = {
+    "plain.earliest-weekly-reset": ROUND_ROBIN,
+    "plain.blocked-account-skipped": ROUND_ROBIN,
+    "plain.reload-back-to-soonest-reset": ROUND_ROBIN,
+    "affinity.earliest-weekly-reset": ROUND_ROBIN,
+    "count-tokens.discovery-kept": ROUND_ROBIN,
+    "sparse-429.earliest-weekly-reset": ROUND_ROBIN,
+    "sparse-429.last-known-reset": ROUND_ROBIN,
+    "sticky-sparse-429.sticky-failover": ROUND_ROBIN,
+    "sticky-sparse-429.fresh-sessions-prefer-c": ROUND_ROBIN,
+    "sticky-sparse-429.fresh-sessions-follow-resets": ROUND_ROBIN,
+    "used-up-tier.lower-tier-takes-request": "stock releases hand the selector only the highest priority tier, so the "
+                                             "request spends its one allowed attempt on a used-up top-tier account and gets its 429",
+}
 
 
 def served(responses):
@@ -541,19 +573,19 @@ def all_complete(responses):
 def run_without_affinity(contract, upstream, proxy, config_path):
     discovery = [contract.send(stream) for stream in (False, True, False)]
     first = served(discovery)
-    contract.check("discovery reaches each top-tier account once", all_complete(discovery) and sorted(first) == ["a", "b", "c"],
+    contract.check("plain.discovery", "discovery reaches each top-tier account once", all_complete(discovery) and sorted(first) == ["a", "b", "c"],
                    f"served {first}")
 
     steady = [contract.send(stream) for stream in (False, True, False, True)]
-    contract.check("new requests go to the earliest weekly reset, not the earliest 5-hour reset",
+    contract.check("plain.earliest-weekly-reset", "new requests go to the earliest weekly reset, not the earliest 5-hour reset",
                    all_complete(steady) and served(steady) == ["b"] * 4, f"served {served(steady)}, expected b for all")
 
     upstream.reject_five_hour("b")
     failover = contract.send(False)
-    contract.check("a quota-blocked soonest account fails over to the next soonest in the same request",
+    contract.check("plain.failover-to-next-soonest", "a quota-blocked soonest account fails over to the next soonest in the same request",
                    failover["complete"] and failover["accounts"] == ["b", "c"], f"upstream calls {failover['accounts']}, client status {failover['status']}")
     after = [contract.send(stream) for stream in (True, False)]
-    contract.check("the blocked account stays skipped while cooling down", all_complete(after) and served(after) == ["c", "c"],
+    contract.check("plain.blocked-account-skipped", "the blocked account stays skipped while cooling down", all_complete(after) and served(after) == ["c", "c"],
                    f"served {served(after)}")
 
     reloads = proxy.log_text().count("config successfully reloaded")
@@ -564,7 +596,7 @@ def run_without_affinity(contract, upstream, proxy, config_path):
     proxy.wait_for_log("config successfully reloaded", reloads)
     time.sleep(1.5)
     rotation = [contract.send(stream) for stream in (False, True, False, True)]
-    contract.check("v8 management switch to round-robin rotates the available accounts",
+    contract.check("plain.round-robin-switch", "v8 management switch to round-robin rotates the available accounts",
                    all_complete(rotation) and set(served(rotation)) == {"a", "c"}, f"served {served(rotation)}")
 
     reloads = proxy.log_text().count("config successfully reloaded")
@@ -572,10 +604,10 @@ def run_without_affinity(contract, upstream, proxy, config_path):
     proxy.wait_for_log("config successfully reloaded", reloads)
     time.sleep(1.5)
     back = [contract.send(stream) for stream in (False, True, False)]
-    contract.check("config file hot reload back to soonest-reset routes to the soonest available account",
+    contract.check("plain.reload-back-to-soonest-reset", "config file hot reload back to soonest-reset routes to the soonest available account",
                    all_complete(back) and served(back) == ["c", "c", "c"], f"served {served(back)}")
 
-    contract.check("a lower priority tier is never used while the top tier is available",
+    contract.check("plain.lower-tier-unused", "a lower priority tier is never used while the top tier is available",
                    "z" not in [call["account"] for call in upstream.since(0)], "account z received no requests")
 
 
@@ -583,17 +615,17 @@ def run_with_affinity(contract, upstream):
     discovery = [contract.send(False), contract.send(True), contract.send(False, session="contract-old-session")]
     first = served(discovery)
     bound = first[-1]
-    contract.check("with session affinity, discovery reaches each top-tier account once",
+    contract.check("affinity.discovery", "with session affinity, discovery reaches each top-tier account once",
                    all_complete(discovery) and sorted(first) == ["a", "b", "c"], f"served {first}")
 
     steady = [contract.send(stream) for stream in (False, True, False, True)]
-    contract.check("with session affinity, new sessions go to the earliest weekly reset",
+    contract.check("affinity.earliest-weekly-reset", "with session affinity, new sessions go to the earliest weekly reset",
                    all_complete(steady) and served(steady) == ["b"] * 4, f"served {served(steady)}, expected b for all")
 
     kept = [contract.send(True, session="contract-old-session"), contract.send(False, session="contract-old-session")]
-    contract.check("an existing session binding stays on its account", all_complete(kept) and served(kept) == [bound, bound],
+    contract.check("affinity.binding-kept", "an existing session binding stays on its account", all_complete(kept) and served(kept) == [bound, bound],
                    f"session bound to {bound} was served by {served(kept)}")
-    contract.check("with session affinity, a lower priority tier is never used",
+    contract.check("affinity.lower-tier-unused", "with session affinity, a lower priority tier is never used",
                    "z" not in [call["account"] for call in upstream.since(0)], "account z received no requests")
 
 
@@ -602,7 +634,7 @@ def run_token_counts_first(contract, upstream):
     counted = [account for count in counts for account in count["accounts"]]
     messages = [contract.send(stream) for stream in (False, True, False, True, False, True)]
     got = served(messages)
-    contract.check("token counts before messages leave every top-tier account discoverable",
+    contract.check("count-tokens.discovery-kept", "token counts before messages leave every top-tier account discoverable",
                    all(count["complete"] and len(count["accounts"]) == 1 for count in counts) and all_complete(messages)
                    and sorted(got[:3]) == ["a", "b", "c"] and got[3:] == ["b", "b", "b"],
                    f"token counts reached {counted}, then messages served {got}, expected a, b and c first and then b")
@@ -610,20 +642,20 @@ def run_token_counts_first(contract, upstream):
 
 def run_sparse_rate_limit(contract, upstream, proxy):
     warm = [contract.send(stream) for stream in (False, True, False, True)]
-    contract.check("before the sparse 429, new requests go to the earliest weekly reset",
+    contract.check("sparse-429.earliest-weekly-reset", "before the sparse 429, new requests go to the earliest weekly reset",
                    all_complete(warm) and served(warm)[3] == "b", f"served {served(warm)}")
 
     upstream.update("b", sparse_429=True)
     failover = contract.send(False)
     upstream.update("b", sparse_429=False, weekly_reset=int(time.time()) + 60 * HOUR)
     cooling = proxy.cooldowns("b")
-    contract.check("a Retry-After-only 429 fails over in the same request and cools the account down",
+    contract.check("sparse-429.failover-and-cooldown", "a Retry-After-only 429 fails over in the same request and cools the account down",
                    failover["complete"] and failover["accounts"] == ["b", "c"] and len(cooling) > 0,
                    f"upstream calls {failover['accounts']}, client status {failover['status']}, cooldowns of b {cooling}")
 
     proxy.wait_until_cooled_down("b")
     after = [contract.send(stream) for stream in (False, True, False)]
-    contract.check("after its cooldown, the account is tried by its last known weekly reset and then ranked by the new one",
+    contract.check("sparse-429.last-known-reset", "after its cooldown, the account is tried by its last known weekly reset and then ranked by the new one",
                    all_complete(after) and served(after) == ["b", "c", "c"],
                    f"served {served(after)}, expected b once (reset 24h) and then c once b reports 60h")
 
@@ -631,26 +663,48 @@ def run_sparse_rate_limit(contract, upstream, proxy):
 def run_sticky_sparse_rate_limit(contract, upstream, proxy):
     upstream.update("c", weekly_reset=int(time.time()) + 12 * HOUR)
     discovery = [contract.send(False, session="contract-a"), contract.send(True, session="contract-b"), contract.send(False, session="contract-c")]
-    contract.check("with session affinity, the earliest-reset account c is discovered last",
+    contract.check("sticky-sparse-429.discovery", "with session affinity, the earliest-reset account c is discovered last",
                    all_complete(discovery) and served(discovery) == ["a", "b", "c"], f"served {served(discovery)}")
 
     upstream.update("c", sparse_429=True)
     sticky = contract.send(False, session="contract-c")
     upstream.update("c", sparse_429=False)
     cooling = proxy.cooldowns("c")
-    contract.check("a sticky request answered by a Retry-After-only 429 fails over in the same request",
+    contract.check("sticky-sparse-429.sticky-failover", "a sticky request answered by a Retry-After-only 429 fails over in the same request",
                    sticky["complete"] and sticky["accounts"] == ["c", "b"] and len(cooling) > 0,
                    f"upstream calls {sticky['accounts']}, client status {sticky['status']}, cooldowns of c {cooling}")
 
     proxy.wait_until_cooled_down("c")
     fresh = [contract.send(True, session="contract-fresh-1"), contract.send(False, session="contract-fresh-2")]
-    contract.check("after its cooldown, fresh sessions prefer c again by the weekly reset its sticky traffic reported",
+    contract.check("sticky-sparse-429.fresh-sessions-prefer-c", "after its cooldown, fresh sessions prefer c again by the weekly reset its sticky traffic reported",
                    all_complete(fresh) and served(fresh) == ["c", "c"], f"served {served(fresh)}, expected c (12h)")
 
     upstream.update("c", weekly_reset=int(time.time()) + 60 * HOUR)
     later = [contract.send(False, session="contract-fresh-3"), contract.send(True, session="contract-fresh-4"), contract.send(False, session="contract-fresh-5")]
-    contract.check("fresh sessions then follow the weekly resets the accounts report",
+    contract.check("sticky-sparse-429.fresh-sessions-follow-resets", "fresh sessions then follow the weekly resets the accounts report",
                    all_complete(later) and served(later) == ["c", "b", "b"], f"served {served(later)}, expected c once, then b (24h) once c reports 60h")
+
+
+def run_used_up_top_tier(contract, upstream, proxy):
+    # Successful answers report a used-up window, a and c for 5 hours and b for the week.
+    # Nothing cools down then; only the headers say these accounts would refuse.
+    for name, window in (("a", "5h"), ("b", "7d"), ("c", "5h")):
+        upstream.update(name, used_up=window)
+    discovery = [contract.send(stream) for stream in (False, True, False)]
+    cooling = {name: proxy.cooldowns(name) for name in ("a", "b", "c")}
+    ready = all_complete(discovery) and sorted(served(discovery)) == ["a", "b", "c"] and not any(cooling.values())
+    contract.check("used-up-tier.top-tier-used-up-not-cooling",
+                   "each top-tier account reports a used-up 5-hour or weekly window in a successful answer and is not cooling down",
+                   ready, f"served {served(discovery)}, cooldowns {cooling}")
+
+    for name in ("a", "b", "c"):
+        upstream.update(name, enforce_used_up=True)
+    after = [contract.send(stream) for stream in (False, True)]
+    contract.check("used-up-tier.lower-tier-takes-request",
+                   "with request-retry 0 and max-retry-credentials 1, new requests go to the usable lower tier while every top-tier account is used up",
+                   ready and all_complete(after) and served(after) == ["z", "z"],
+                   f"upstream calls {[response['accounts'] for response in after]}, client status {[response['status'] for response in after]}, "
+                   "expected exactly [z] for each")
 
 
 def main():
@@ -734,13 +788,15 @@ def run_all(binary, workdir, upstream, results):
         }
 
         runs = (
-            ("without session affinity", "plain", False, lambda c, u, p, cfg: run_without_affinity(c, u, p, cfg)),
-            ("with session affinity", "affinity", True, lambda c, u, p, cfg: run_with_affinity(c, u)),
-            ("with token counts before messages", "count-tokens", False, lambda c, u, p, cfg: run_token_counts_first(c, u)),
-            ("with a Retry-After-only 429", "sparse-429", False, lambda c, u, p, cfg: run_sparse_rate_limit(c, u, p)),
-            ("with session affinity and a sticky Retry-After-only 429", "sticky-sparse-429", True, lambda c, u, p, cfg: run_sticky_sparse_rate_limit(c, u, p)),
+            # label, folder, session affinity, request-retry, max-retry-credentials, scenario
+            ("without session affinity", "plain", False, 1, 0, lambda c, u, p, cfg: run_without_affinity(c, u, p, cfg)),
+            ("with session affinity", "affinity", True, 1, 0, lambda c, u, p, cfg: run_with_affinity(c, u)),
+            ("with token counts before messages", "count-tokens", False, 1, 0, lambda c, u, p, cfg: run_token_counts_first(c, u)),
+            ("with a Retry-After-only 429", "sparse-429", False, 1, 0, lambda c, u, p, cfg: run_sparse_rate_limit(c, u, p)),
+            ("with session affinity and a sticky Retry-After-only 429", "sticky-sparse-429", True, 1, 0, lambda c, u, p, cfg: run_sticky_sparse_rate_limit(c, u, p)),
+            ("with a used-up top tier and one allowed attempt", "used-up-tier", False, 0, 1, lambda c, u, p, cfg: run_used_up_top_tier(c, u, p)),
         )
-        for label, folder, affinity, scenario in runs:
+        for label, folder, affinity, request_retry, max_retry_credentials, scenario in runs:
             print(f"== run {label}", flush=True)
             run_dir = os.path.join(workdir, folder)
             auth_dir = os.path.join(run_dir, "auths")
@@ -748,7 +804,7 @@ def run_all(binary, workdir, upstream, results):
             write_auth_files(auth_dir)
             config_path = os.path.join(run_dir, "config.yaml")
             port = free_port()
-            write_config(config_path, port, proxy_port, auth_dir, "soonest-reset", affinity)
+            write_config(config_path, port, proxy_port, auth_dir, "soonest-reset", affinity, request_retry, max_retry_credentials)
             upstream.reset_state()
             proxy = Proxy(binary, run_dir, port, env)
             proxy.start(config_path)
