@@ -37,20 +37,16 @@ MAX_PATCH_COMMITS = 50
 # When upstream changes its packaging, review runtime.Dockerfile before updating this.
 UPSTREAM_DOCKERFILE_SHA256 = "4383961a3b97fe728e2226bf417686063569aa43f9d103f37871922561e40488"
 
-# Stock releases route soonest-reset like round-robin, which passes these. A stock
-# failure here means a broken build or harness, not missing soonest-reset support.
-BASELINE_CHECKS = (
-    "discovery reaches each top-tier account once",
-    "v8 management switch to round-robin rotates the available accounts",
-    "a lower priority tier is never used while the top tier is available",
-    "with session affinity, discovery reaches each top-tier account once",
-    "an existing session binding stays on its account",
-    "with session affinity, a lower priority tier is never used",
-)
-SOONEST_CHECKS = (
-    "new requests go to the earliest weekly reset, not the earliest 5-hour reset",
-    "with session affinity, new sessions go to the earliest weekly reset",
-)
+# The contract report format this builder reads: the one with stable check IDs and the
+# outcome the contract expects from a release without the patch.
+CONTRACT_REPORT_KEYS = {"binary", "exit_code", "harness_error", "checks", "refused_outbound", "unexpected_upstream"}
+CONTRACT_CHECK_KEYS = {"id", "check", "passed", "detail", "stock_expected", "stock_failure_reason"}
+CONTRACT_CHECK_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+")
+# The ranking checks that make soonest-reset what it is. A contract without them, or that
+# expects a release without the patch to pass them, cannot show that the patch is needed.
+CORE_CHECK_IDS = ("plain.earliest-weekly-reset", "affinity.earliest-weekly-reset")
+# Where lane.sh puts the binary that the contract runs; the report must name it.
+TESTED_BINARY = "/tmp/out/CLIProxyAPI"
 
 GO_MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
 
@@ -362,36 +358,61 @@ def lane_problems(lane):
 
 
 def contract_checks(lane):
+    """Return the contract's checks in order after validating the report against the lane."""
     if lane["contract"] is None:
         raise ValueError("the contract did not run")
     try:
         report = json.loads(lane["report"] or "")
     except ValueError:
         raise ValueError("contract.json is missing or not JSON")
-    checks = report.get("checks") if isinstance(report, dict) else None
-    if not isinstance(checks, list) or not checks or not all(
-            isinstance(c, dict) and isinstance(c.get("check"), str) and isinstance(c.get("passed"), bool) for c in checks):
-        raise ValueError("contract.json has no well-formed checks")
-    if report.get("exit_code") != lane["contract"]:
-        raise ValueError(f"contract.json says exit {report.get('exit_code')!r} but the contract exited {lane['contract']}")
-    unexpected = report.get("unexpected_upstream")
-    if not isinstance(unexpected, list):
-        raise ValueError("contract.json has no unexpected_upstream list")
-    if unexpected:
-        raise ValueError(f"the binary sent requests the fake upstream does not serve: {unexpected}")
-    results = {c["check"]: c["passed"] for c in checks}
-    if len(results) != len(checks):
-        raise ValueError("contract.json repeats a check name")
-    missing = [name for name in BASELINE_CHECKS + SOONEST_CHECKS if name not in results]
-    if missing:
-        raise ValueError(f"contract.json lacks known checks {missing}")
-    if (lane["contract"] == 0) != all(results.values()):
+    if not isinstance(report, dict) or set(report) != CONTRACT_REPORT_KEYS:
+        keys = sorted(report) if isinstance(report, dict) else type(report).__name__
+        raise ValueError(f"contract.json has fields {clip(repr(keys))}, not the report format with check IDs")
+    if report["binary"] != TESTED_BINARY:
+        raise ValueError(f"contract.json reports on {clip(repr(report['binary']))}, not the lane's binary {TESTED_BINARY}")
+    if report["exit_code"] != lane["contract"] or report["exit_code"] not in (0, 1, 2):
+        raise ValueError(f"contract.json says exit {clip(repr(report['exit_code']))} but the contract exited {lane['contract']}")
+    if (report["harness_error"] is None) != (report["exit_code"] != 2):
+        raise ValueError("contract.json reports a harness error only with exit 2")
+    for key in ("refused_outbound", "unexpected_upstream"):
+        if not isinstance(report[key], list) or not all(isinstance(item, str) for item in report[key]):
+            raise ValueError(f"contract.json has no {key} list")
+    if report["unexpected_upstream"]:
+        raise ValueError(f"the binary sent requests the fake upstream does not serve: {clip(repr(report['unexpected_upstream']))}")
+    checks = report["checks"]
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("contract.json has no checks")
+    for check in checks:
+        if not (isinstance(check, dict) and set(check) == CONTRACT_CHECK_KEYS
+                and isinstance(check["id"], str) and CONTRACT_CHECK_ID_RE.fullmatch(check["id"])
+                and isinstance(check["check"], str) and check["check"] and isinstance(check["passed"], bool)
+                and isinstance(check["detail"], str) and check["stock_expected"] in ("pass", "fail")
+                and (isinstance(check["stock_failure_reason"], str) and check["stock_failure_reason"]
+                     if check["stock_expected"] == "fail" else check["stock_failure_reason"] is None)):
+            raise ValueError(f"contract.json has a malformed check: {clip(repr(check))}")
+    for field in ("id", "check"):
+        if len({check[field] for check in checks}) != len(checks):
+            raise ValueError(f"contract.json repeats a check {field}")
+    expected = {check["id"]: check["stock_expected"] for check in checks}
+    core = [check_id for check_id in CORE_CHECK_IDS if expected.get(check_id) != "fail"]
+    if core:
+        raise ValueError(f"contract.json lacks the soonest-reset ranking checks {core} expected to fail without the patch")
+    if report["exit_code"] != 2 and (report["exit_code"] == 0) != all(check["passed"] for check in checks):
         raise ValueError("the contract exit code disagrees with its check results")
-    return results
+    return checks
 
 
-def summary(results):
-    return {"passed": sum(results.values()), "total": len(results), "failed": [n for n, ok in results.items() if not ok]}
+def summary(checks, stock=False):
+    failed = [check for check in checks if not check["passed"]]
+    result = {"passed": len(checks) - len(failed), "total": len(checks), "failed": [check["check"] for check in failed],
+              "failed_ids": [check["id"] for check in failed]}
+    if stock:
+        result["unexpected_passes"] = [check["id"] for check in checks if check["passed"] and check["stock_expected"] == "fail"]
+    return result
+
+
+def contract_policy(check):
+    return check["id"], check["check"], check["stock_expected"]
 
 
 def classify_stock(lane):
@@ -401,22 +422,19 @@ def classify_stock(lane):
     if lane["contract"] not in (0, 1):
         raise Stop("stock-failed", f"stock contract {describe(lane['contract'])}; only exit 0 or 1 is a contract result")
     try:
-        results = contract_checks(lane)
+        checks = contract_checks(lane)
     except ValueError as err:
         raise Stop("stock-failed", f"stock contract {describe(lane['contract'])} without a usable result: {err}")
     if lane["contract"] == 0:
-        return "passes", results
-    broken = [name for name in BASELINE_CHECKS if not results[name]]
-    if broken:
-        raise Stop("stock-failed", "stock fails checks that do not depend on soonest-reset, so its contract result "
-                   f"does not show missing support: {broken}", contract=summary(results))
-    if all(results[name] for name in SOONEST_CHECKS):
-        raise Stop("stock-failed", "stock fails the contract but passes every known soonest-reset ranking check; "
-                   "review whether upstream now supports soonest-reset", contract=summary(results))
-    return "needs-patch", results
+        return "passes", checks
+    unexplained = [check["id"] for check in checks if not check["passed"] and check["stock_expected"] != "fail"]
+    if unexplained:
+        raise Stop("stock-failed", "stock fails checks that the contract expects a release without the patch to pass, "
+                   f"so its result does not show missing support: {unexplained}", contract=summary(checks))
+    return "needs-patch", checks
 
 
-def check_patched(lane, stock_lane, stock_results):
+def check_patched(lane, stock_lane, stock_checks):
     problems = lane_problems(lane)
     new = sorted(set(lane["unformatted"]) - set(stock_lane["unformatted"]))
     if new:
@@ -424,14 +442,14 @@ def check_patched(lane, stock_lane, stock_results):
     if problems:
         raise Stop("patched-failed", f"patched lane failed: {'; '.join(problems)}; see {lane['path']}", unformatted=new)
     try:
-        results = contract_checks(lane)
+        checks = contract_checks(lane)
     except ValueError as err:
         raise Stop("patched-failed", f"patched contract {describe(lane['contract'])} without a usable result: {err}")
     if lane["contract"] != 0:
-        raise Stop("patched-failed", f"patched build fails the contract: {summary(results)['failed']}", contract=summary(results))
-    if list(results) != list(stock_results):
+        raise Stop("patched-failed", f"patched build fails the contract: {summary(checks)['failed_ids']}", contract=summary(checks))
+    if [contract_policy(c) for c in checks] != [contract_policy(c) for c in stock_checks]:
         raise Stop("patched-failed", "the contract ran different checks on the stock and patched builds")
-    return results
+    return checks
 
 
 def check_binary(root, name, commit):
@@ -606,10 +624,10 @@ class Builder:
         self.go_image = self.resolve(GO_IMAGE)
         self.runtime_image = self.resolve(RUNTIME_IMAGE)
         stock = self.lane("stock", a.upstream_commit)
-        verdict, stock_results = classify_stock(stock)
+        verdict, stock_checks = classify_stock(stock)
         if verdict == "passes":
-            return "stock-passes", (f"stock {a.tag} passes all {len(stock_results)} contract checks; "
-                                    "the patch is no longer needed and no patched image was built"), {"contract": summary(stock_results)}
+            return "stock-passes", (f"stock {a.tag} passes all {len(stock_checks)} contract checks; "
+                                    "the patch is no longer needed and no patched image was built"), {"contract": summary(stock_checks)}
 
         self.stage = "replay"
         candidate, replayed = self.replay()
@@ -617,11 +635,11 @@ class Builder:
         config_example = self.regular_blob(candidate, "config.example.yaml")
         self.stage = "patched"
         patched = self.lane("patched", candidate)
-        patched_results = check_patched(patched, stock, stock_results)
+        patched_checks = check_patched(patched, stock, stock_checks)
         binary = check_binary(patched["path"], "CLIProxyAPI", candidate)
 
         self.stage = "package"
-        receipt = self.package(candidate, replayed, binary, config_example, stock_results, patched_results)
+        receipt = self.package(candidate, replayed, binary, config_example, stock_checks, patched_checks)
         return "candidate", f"candidate {candidate} for {a.tag} is image {receipt['image']['id']}", {"receipt": "receipt.json"}
 
     def regular_blob(self, commit, path, modes=("100644",)):
@@ -723,7 +741,7 @@ class Builder:
         self.git("update-ref", "refs/heads/candidate", candidate)
         return candidate, replayed
 
-    def package(self, candidate, replayed, binary, config_example, stock_results, patched_results):
+    def package(self, candidate, replayed, binary, config_example, stock_checks, patched_checks):
         a = self.args
         print("== package the tested binary", flush=True)
         context = os.path.join(self.scratch, "runtime")
@@ -780,7 +798,7 @@ class Builder:
                           "replayed": replayed, "committer": f"{COMMITTER_NAME} <{COMMITTER_EMAIL}>",
                           "bundle": os.path.basename(bundle), "bundle_sha256": sha256_file(bundle)},
             "contract": {"path": CONTRACT_PATH, "sha256": sha256_file(self.contract),
-                         "stock": summary(stock_results), "patched": summary(patched_results)},
+                         "stock": summary(stock_checks, stock=True), "patched": summary(patched_checks)},
             "build": {"platform": PLATFORM, "go_image": self.go_image, "runtime_image": self.runtime_image,
                       "builder_files": {f: sha256_file(os.path.join(HERE, f)) for f in BUILDER_FILES}},
             "binary": {"sha256": expected["CLIProxyAPI/CLIProxyAPI"], "version": a.tag, "commit": candidate,

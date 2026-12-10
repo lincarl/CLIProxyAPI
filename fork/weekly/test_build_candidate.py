@@ -110,17 +110,33 @@ else:
 
 DOCKERFILE = b"FROM debian:bookworm\n"
 CONTRACT = b"print('fixture contract')\n"
-ALL_CHECKS = list(bc.BASELINE_CHECKS) + list(bc.SOONEST_CHECKS) + ["a check the builder does not know"]
+ROUND_ROBIN = "stock releases route soonest-reset like round-robin"
+# (id, name, reason a release without the patch fails it), as the contract reports them.
+CHECKS = (("plain.discovery", "discovery reaches each top-tier account once", None),
+          ("plain.earliest-weekly-reset", "new requests go to the earliest weekly reset, not the earliest 5-hour reset", ROUND_ROBIN),
+          ("plain.lower-tier-unused", "a lower priority tier is never used while the top tier is available", None),
+          ("affinity.earliest-weekly-reset", "with session affinity, new sessions go to the earliest weekly reset", ROUND_ROBIN),
+          ("used-up-tier.lower-tier-takes-request", "new requests go to the usable lower tier while the top tier is used up",
+           "stock releases spend the one allowed attempt on the used-up top tier"))
+STOCK_FAILURES = tuple(check_id for check_id, _, reason in CHECKS if reason)
 
 
-def report(failed=(), drop=(), exit_code=None, unexpected=()):
-    checks = [{"check": name, "passed": name not in failed, "detail": "fixture"} for name in ALL_CHECKS if name not in drop]
+def report(failed=(), drop=(), exit_code=None, unexpected=(), binary="/tmp/out/CLIProxyAPI"):
+    checks = [{"id": check_id, "check": name, "passed": check_id not in failed, "detail": "fixture",
+               "stock_expected": "fail" if reason else "pass", "stock_failure_reason": reason}
+              for check_id, name, reason in CHECKS if check_id not in drop]
     code = exit_code if exit_code is not None else (1 if failed else 0)
-    return {"binary": "/tmp/out/CLIProxyAPI", "exit_code": code, "checks": checks,
-            "refused_outbound": ["CONNECT updates.example.invalid:443"], "unexpected_upstream": list(unexpected)}
+    return {"binary": binary, "exit_code": code, "harness_error": "fixture harness error" if code == 2 else None,
+            "checks": checks, "refused_outbound": ["CONNECT updates.example.invalid:443"], "unexpected_upstream": list(unexpected)}
 
 
-STOCK = {"contract_exit": 1, "report": report(failed=bc.SOONEST_CHECKS + ("a check the builder does not know",))}
+def with_check(base, index, **change):
+    changed = json.loads(json.dumps(base))
+    changed["checks"][index].update(change)
+    return changed
+
+
+STOCK = {"contract_exit": 1, "report": report(failed=STOCK_FAILURES)}
 PATCHED = {"contract_exit": 0, "report": report()}
 
 MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
@@ -437,25 +453,43 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(self.lane_builds(docker), ["stock"])
         self.assertFalse(os.path.exists(os.path.join(out, "receipt.json")))
 
-    def test_generic_stock_failures_are_not_read_as_missing_support(self):
+    def test_stock_contract_failures_must_all_be_expected_without_the_patch(self):
+        without_ids = report(failed=STOCK_FAILURES)
+        for check in without_ids["checks"]:
+            del check["id"], check["stock_expected"], check["stock_failure_reason"]
+        without_harness_field = report(failed=STOCK_FAILURES)
+        del without_harness_field["harness_error"]
         cases = {
             "go test fails": dict(STOCK, go_test=1),
-            "contract harness error after the known checks": dict(STOCK, contract_exit=2, report=report(
-                failed=bc.SOONEST_CHECKS + ("a check the builder does not know",), exit_code=2)),
-            "unexpected upstream requests": dict(STOCK, report=report(
-                failed=bc.SOONEST_CHECKS + ("a check the builder does not know",), unexpected=("POST /v1/complete",))),
-            "baseline behavior broken": dict(STOCK, report=report(failed=bc.SOONEST_CHECKS + bc.BASELINE_CHECKS[:1])),
+            "contract harness error after the checks": dict(STOCK, contract_exit=2, report=report(failed=STOCK_FAILURES, exit_code=2)),
+            "unexpected upstream requests": dict(STOCK, report=report(failed=STOCK_FAILURES, unexpected=("POST /v1/complete",))),
+            "a check expected to pass fails": dict(STOCK, report=report(failed=STOCK_FAILURES + ("plain.lower-tier-unused",))),
+            "report names another binary": dict(STOCK, report=report(failed=STOCK_FAILURES, binary="/tmp/elsewhere/CLIProxyAPI")),
             "report missing": dict(STOCK, report=None),
-            "report lacks a known check": dict(STOCK, report=report(failed=bc.SOONEST_CHECKS[1:], drop=bc.SOONEST_CHECKS[:1])),
-            "report from another exit code": dict(STOCK, report=report(failed=bc.SOONEST_CHECKS, exit_code=0)),
-            "exit 0 with failed checks": dict(STOCK, contract_exit=0, report=report(failed=bc.SOONEST_CHECKS, exit_code=0)),
-            "only checks the builder does not know fail": dict(STOCK, report=report(failed=("a check the builder does not know",))),
+            "checks in the format without IDs": dict(STOCK, report=without_ids),
+            "report in the format without harness_error": dict(STOCK, report=without_harness_field),
+            "report lacks a ranking check": dict(STOCK, report=report(failed=STOCK_FAILURES[1:], drop=STOCK_FAILURES[:1])),
+            "ranking check expected to pass on stock": dict(STOCK, report=with_check(
+                report(failed=STOCK_FAILURES[1:]), 1, stock_expected="pass", stock_failure_reason=None)),
+            "check IDs repeat": dict(STOCK, report=with_check(report(failed=STOCK_FAILURES), 2, id="plain.discovery")),
+            "unknown expected outcome": dict(STOCK, report=with_check(report(failed=STOCK_FAILURES), 0, stock_expected="flaky")),
+            "harness error with exit 1": dict(STOCK, report=dict(report(failed=STOCK_FAILURES), harness_error="setup failed")),
+            "report from another exit code": dict(STOCK, report=report(failed=STOCK_FAILURES, exit_code=2)),
+            "exit 0 with failed checks": dict(STOCK, contract_exit=0, report=report(failed=STOCK_FAILURES, exit_code=0)),
         }
         for name, stock in cases.items():
             with self.subTest(name):
                 code, result, docker, _ = self.build(self.output(), {"stock": stock, "patched": PATCHED})
                 self.assert_status(code, result, "stock-failed")
                 self.assertEqual(self.lane_builds(docker), ["stock"])
+
+    def test_stock_that_already_passes_some_expected_failures_is_built_and_recorded(self):
+        out = self.output()
+        code, result, _, _ = self.build(out, {"stock": dict(STOCK, report=report(failed=STOCK_FAILURES[:1])), "patched": PATCHED})
+        self.assert_status(code, result, "candidate")
+        with open(os.path.join(out, "receipt.json")) as handle:
+            stock = json.load(handle)["contract"]["stock"]
+        self.assertEqual((stock["failed_ids"], stock["unexpected_passes"]), (["plain.earliest-weekly-reset"], list(STOCK_FAILURES[1:])))
 
     def test_replay_conflict_names_commit_and_paths_and_stops(self):
         out = self.output()
@@ -467,10 +501,12 @@ class BuilderTest(unittest.TestCase):
 
     def test_patched_failures_stop_before_packaging(self):
         cases = {
-            "contract fails": (dict(PATCHED, contract_exit=1, report=report(failed=bc.SOONEST_CHECKS[:1])), "contract"),
+            "contract fails": (dict(PATCHED, contract_exit=1, report=report(failed=STOCK_FAILURES[:1])), "contract"),
             "new unformatted file": (dict(PATCHED, gofmt=["internal/new.go"]), "internal/new.go"),
             "tests fail": (dict(PATCHED, go_test=1), "go test"),
             "unexpected upstream requests": (dict(PATCHED, report=report(unexpected=("GET /v1/models",))), "GET /v1/models"),
+            "report names another binary": (dict(PATCHED, report=report(binary="/tmp/elsewhere/CLIProxyAPI")), "/tmp/elsewhere"),
+            "contract ran other checks than on stock": (dict(PATCHED, report=report(drop=("plain.discovery",))), "different checks"),
         }
         for name, (patched, needle) in cases.items():
             with self.subTest(name):
