@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_candidate as bc  # noqa: E402
 
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import hashlib, io, json, os, sys, tarfile
+import gzip, hashlib, io, json, os, sys, tarfile
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
@@ -38,6 +38,85 @@ def build_arg(key):
 def write(path, data):
     with open(path, "wb") as handle:
         handle.write(data if isinstance(data, bytes) else data.encode())
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def descriptor(media_type, data):
+    return {"mediaType": media_type, "digest": "sha256:" + sha(data), "size": len(data)}
+
+
+def layer_tar(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, kind, data, mode in entries:
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            elif kind == "link":
+                info.type, info.linkname = tarfile.SYMTYPE, data
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+
+
+def image(tag):
+    """The image ID docker image inspect reports and the files docker save writes, in the layout of
+    Docker 25+ with the classic image store, or with the containerd store for variant containerd."""
+    variant = scenario.get("save", "")
+    binary, config_example = bytes.fromhex(state[tag]["binary"]), bytes.fromhex(state[tag]["config"])
+    if variant == "tamper":
+        binary += b"tampered"
+    layers = [layer_tar([("etc", "dir", None, 0o755), ("etc/os-release", "file", b"ID=debian\n", 0o644)]),
+              layer_tar([("CLIProxyAPI", "dir", None, 0o755), ("CLIProxyAPI/CLIProxyAPI", "file", binary, 0o755),
+                         ("CLIProxyAPI/config.example.yaml", "file", config_example, 0o644)])]
+    if variant == "whiteout":
+        layers.append(layer_tar([("CLIProxyAPI/.wh.CLIProxyAPI", "file", b"", 0o644)]))
+    if variant == "symlink":
+        layers.append(layer_tar([("CLIProxyAPI/CLIProxyAPI", "link", "/bin/sh", 0o777)]))
+    diff_ids = ["sha256:" + sha(layer) for layer in layers]
+    if variant == "diff-id":
+        diff_ids[1] = "sha256:" + sha(b"another layer")
+    containerd = variant == "containerd"
+    blobs = [gzip.compress(layer, mtime=0) for layer in layers] if containerd else layers
+    layer_type = "application/vnd.oci.image.layer.v1.tar" + ("+gzip" if containerd else "")
+    config = json.dumps({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": diff_ids},
+                         "config": {"Cmd": ["./CLIProxyAPI"], "WorkingDir": "/CLIProxyAPI", "Env": ["PATH=/usr/local/bin:/usr/bin:/bin"]}}).encode()
+    manifest = json.dumps({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+                           "config": descriptor("application/vnd.oci.image.config.v1+json", config),
+                           "layers": [descriptor(layer_type, blob) for blob in blobs]}).encode()
+    files = {"blobs/sha256/" + sha(blob): blob for blob in [config, manifest] + blobs}
+    top, image_id = descriptor(OCI_MANIFEST, manifest), "sha256:" + sha(config)
+    if containerd:
+        index = json.dumps({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [
+            dict(descriptor(OCI_MANIFEST, manifest), platform={"architecture": "amd64", "os": "linux"})]}).encode()
+        files["blobs/sha256/" + sha(index)] = index
+        top = descriptor(OCI_INDEX, index)
+        image_id = top["digest"]
+    name = "docker.io/library/" + ("another:image" if variant == "other-tag" else tag)
+    top["annotations"] = {"io.containerd.image.name": name, "org.opencontainers.image.ref.name": name.rsplit(":", 1)[1]}
+    legacy_layers = ["blobs/sha256/" + sha(blob) for blob in blobs]
+    if variant == "layer-order":
+        legacy_layers.reverse()
+    files.update({"oci-layout": json.dumps({"imageLayoutVersion": "1.0.0"}).encode(),
+                  "index.json": json.dumps({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [top]}).encode(),
+                  "manifest.json": json.dumps([{"Config": "blobs/sha256/" + sha(config), "RepoTags": [tag],
+                                                "Layers": legacy_layers}]).encode()})
+    if variant == "swapped-config":
+        files["blobs/sha256/" + sha(config)] = config.replace(b"PATH=/usr/local/bin", b"PATH=/tmp/evil1/bin")
+    if variant == "other-id":
+        image_id = "sha256:" + sha(b"another image")
+    return image_id, files
 
 
 ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00\x3e\x00"
@@ -81,26 +160,14 @@ elif args[:2] == ["image", "inspect"]:
     tag = args[-1]
     if tag not in state:
         sys.exit("Error: No such image: " + tag)
-    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
-    print(json.dumps([{"Id": "sha256:" + hashlib.sha256(config).hexdigest(), "Os": "linux",
-                       "Architecture": scenario.get("image_architecture", "amd64"), "RepoTags": [tag]}]))
+    print(json.dumps([{"Id": image(tag)[0], "Os": "linux", "Architecture": scenario.get("image_architecture", "amd64"),
+                       "RepoTags": [tag]}]))
+elif args[:2] == ["image", "rm"]:
+    state.pop(args[-1], None)
+    json.dump(state, open(state_path, "w"))
 elif args[0] == "save":
-    tag = args[-1]
-    binary = bytes.fromhex(state[tag]["binary"])
-    if scenario.get("tamper"):
-        binary += b"tampered"
-    layer = io.BytesIO()
-    with tarfile.open(fileobj=layer, mode="w") as tar:
-        for name, data in (("CLIProxyAPI/CLIProxyAPI", binary), ("CLIProxyAPI/config.example.yaml", bytes.fromhex(state[tag]["config"]))):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
-    blobs = {hashlib.sha256(config).hexdigest(): config, hashlib.sha256(layer.getvalue()).hexdigest(): layer.getvalue()}
-    manifest = [{"Config": "blobs/sha256/" + hashlib.sha256(config).hexdigest(), "RepoTags": [tag],
-                 "Layers": ["blobs/sha256/" + hashlib.sha256(layer.getvalue()).hexdigest()]}]
     with tarfile.open(opt("-o")[0], mode="w") as tar:
-        for name, data in [("manifest.json", json.dumps(manifest).encode())] + [("blobs/sha256/" + k, v) for k, v in blobs.items()]:
+        for name, data in image(args[-1])[1].items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
@@ -515,12 +582,35 @@ class BuilderTest(unittest.TestCase):
                 self.assertIn(needle, json.dumps(result))
                 self.assertEqual(self.lane_builds(docker), ["stock", "patched"])
 
-    def test_archive_that_does_not_hold_the_tested_binary_is_rejected(self):
+    def test_archive_must_bind_the_tested_files_to_the_image(self):
+        variants = {
+            "binary in the layer differs": "tamper",
+            "a later layer deletes the binary": "whiteout",
+            "a later layer replaces the binary with a symlink": "symlink",
+            "manifest.json lists the layers in another order": "layer-order",
+            "a layer differs from the config's diff_ids": "diff-id",
+            "the config blob was swapped for one with another PATH": "swapped-config",
+            "index.json names another image": "other-tag",
+            "the inspected image ID is not in the archive": "other-id",
+        }
+        for name, variant in variants.items():
+            with self.subTest(name):
+                out = self.output()
+                code, result, docker, _ = self.build(out, {"stock": STOCK, "patched": PATCHED, "save": variant})
+                self.assert_status(code, result, "error")
+                self.assertEqual(result["stage"], "package")
+                self.assertEqual([f for f in os.listdir(out) if f.endswith((".tar.gz", ".json")) and f != "result.json"], [])
+                tag = [call[call.index("--tag") + 1] for call in docker if "--load" in call][0]
+                self.assertIn(["image", "rm", tag], docker)
+
+    def test_containerd_image_store_archive_is_accepted(self):
         out = self.output()
-        code, result, _, _ = self.build(out, {"stock": STOCK, "patched": PATCHED, "tamper": True})
-        self.assert_status(code, result, "error")
-        self.assertEqual(result["stage"], "package")
-        self.assertFalse(os.path.exists(os.path.join(out, "receipt.json")))
+        code, result, docker, _ = self.build(out, {"stock": STOCK, "patched": PATCHED, "save": "containerd"})
+        self.assert_status(code, result, "candidate")
+        with open(os.path.join(out, "receipt.json")) as handle:
+            image = json.load(handle)["image"]
+        self.assertEqual(image["id"], image["index_digest"])
+        self.assertEqual([layer["media_type"] for layer in image["layers"]], ["application/vnd.oci.image.layer.v1.tar+gzip"] * 2)
 
     def test_candidate_receipt_pins_inputs_candidate_and_archive(self):
         fx = self.fx
@@ -557,8 +647,10 @@ class BuilderTest(unittest.TestCase):
         archive = os.path.join(out, receipt["archive"]["file"])
         with open(archive, "rb") as handle:
             self.assertEqual(hashlib.sha256(handle.read()).hexdigest(), receipt["archive"]["sha256"])
-        self.assertTrue(receipt["image"]["id"].startswith("sha256:"))
+        self.assertEqual(receipt["image"]["id"], receipt["image"]["config_digest"])
         self.assertEqual((receipt["image"]["os"], receipt["image"]["architecture"]), ("linux", "amd64"))
+        self.assertEqual(receipt["image"]["files"]["CLIProxyAPI/CLIProxyAPI"], {"sha256": receipt["binary"]["sha256"], "mode": "0755"})
+        self.assertEqual(len(receipt["image"]["layers"]), 2)
         flat = [arg for call in docker for arg in call]
         for forbidden in ("push", "--push", "login", "prune", "run", "--secret", "--ssh", "rmi"):
             self.assertNotIn(forbidden, flat)

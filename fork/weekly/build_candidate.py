@@ -464,43 +464,167 @@ def check_binary(root, name, commit):
     return data
 
 
+OCI_INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+OCI_MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+OCI_CONFIG_TYPES = ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json")
+OCI_LAYER_TYPES = {"application/vnd.oci.image.layer.v1.tar": False, "application/vnd.docker.image.rootfs.diff.tar": False,
+                   "application/vnd.oci.image.layer.v1.tar+gzip": True, "application/vnd.docker.image.rootfs.diff.tar.gzip": True}
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+IMAGE_DIR = "CLIProxyAPI"
+
+
+def apply_layer(state, layer):
+    """Apply one image layer, a tar stream, to state ({path: (kind, sha256, mode)}) for the paths
+    under IMAGE_DIR, with OCI whiteouts: the layer's deletions apply to the layers below it."""
+    removed, entries = [], []
+    for member in layer:
+        name = os.path.normpath(member.name).lstrip("/")
+        if name == ".." or name.startswith("../"):
+            raise ValueError(f"layer entry {clip(repr(member.name))} leaves the image root")
+        parent, base = os.path.split(name)
+        if base == ".wh..wh..opq":
+            removed.append(parent + "/" if parent and parent != "." else "")
+        elif base.startswith(".wh."):
+            removed.append(os.path.join(parent, base[4:]))
+        elif name == IMAGE_DIR or name.startswith(IMAGE_DIR + "/"):
+            kind = "dir" if member.isdir() else "file" if member.isfile() else "other"
+            digest = hashlib.sha256(layer.extractfile(member).read()).hexdigest() if kind == "file" else None
+            entries.append((name, (kind, digest, member.mode)))
+    # A removed path that ends in "/" or is empty marks an opaque folder, which keeps itself but not its contents.
+    for gone in removed:
+        prefix = gone if gone == "" or gone.endswith("/") else gone + "/"
+        for path in [p for p in state if p == gone or p.startswith(prefix)]:
+            del state[path]
+    for name, entry in entries:
+        if entry[0] != "dir":
+            for path in [p for p in state if p.startswith(name + "/")]:
+                del state[path]
+        state[name] = entry
+
+
 def verify_archive(path, image_id, local_tag, expected):
+    """Check that the `docker save` archive at path holds one linux/amd64 image tagged local_tag,
+    whose ID is image_id, whose index, manifest, config and ordered layers agree with each other
+    and with their digests, and whose final filesystem holds the expected files
+    ({path: (sha256, executable)}). Return what was checked, for the receipt."""
     def fail(reason):
-        raise Stop("error", f"image archive {path} {reason}")
+        raise Stop("error", f"image archive {os.path.basename(path)} {reason}")
 
-    with tarfile.open(path) as archive:
-        def read(name):
+    with tarfile.open(path, mode="r:") as archive:
+        members = {}
+        for member in archive.getmembers():
+            name = os.path.normpath(member.name)
+            if name.startswith(("/", "..")) or name in members:
+                fail(f"has an unsafe or repeated entry {clip(repr(member.name))}")
+            if member.isfile():
+                members[name] = member
+            elif not member.isdir():
+                fail(f"has {clip(repr(member.name))}, which is neither a file nor a folder")
+
+        def read(name, limit=4 << 20):
+            member = members.get(name)
+            if member is None or member.size > limit:
+                fail(f"lacks {name} or it is too large")
+            return archive.extractfile(member).read()
+
+        def parse(name, data):
             try:
-                return archive.extractfile(archive.getmember(name)).read()
-            except (KeyError, AttributeError):
-                fail(f"lacks {name}")
+                return json.loads(data)
+            except ValueError:
+                fail(f"has {name} that is not JSON")
 
-        manifest = json.loads(read("manifest.json"))
-        if not isinstance(manifest, list) or len(manifest) != 1:
-            fail("must hold exactly one image")
-        entry = manifest[0]
-        if local_tag not in (entry.get("RepoTags") or []):
-            fail(f"is not tagged {local_tag}")
-        config_bytes = read(entry["Config"])
-        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
-        ids = {config_digest}
-        if "index.json" in archive.getnames():
-            ids.update(m.get("digest") for m in json.loads(read("index.json")).get("manifests", []))
-        if image_id not in ids:
+        def blob(descriptor, types):
+            if not isinstance(descriptor, dict) or descriptor.get("mediaType") not in types \
+                    or not DIGEST_RE.fullmatch(str(descriptor.get("digest"))) or not isinstance(descriptor.get("size"), int):
+                fail(f"has an unsupported descriptor {clip(repr(descriptor))}")
+            name = "blobs/sha256/" + descriptor["digest"][7:]
+            member = members.get(name)
+            if member is None or member.size != descriptor["size"]:
+                fail(f"lacks {name} or its size differs from its descriptor")
+            digest = hashlib.sha256()
+            with archive.extractfile(member) as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            if "sha256:" + digest.hexdigest() != descriptor["digest"]:
+                fail(f"has {name} whose content does not match its digest")
+            return member
+
+        if parse("oci-layout", read("oci-layout")) != {"imageLayoutVersion": "1.0.0"}:
+            fail("is not an OCI image layout version 1.0.0")
+        index = parse("index.json", read("index.json"))
+        if not isinstance(index, dict) or index.get("schemaVersion") != 2 or not isinstance(index.get("manifests"), list) \
+                or len(index["manifests"]) != 1:
+            fail("must list exactly one image in index.json")
+        top = index["manifests"][0]
+        annotations = (top.get("annotations") if isinstance(top, dict) else None) or {}
+        if annotations.get("io.containerd.image.name", f"docker.io/library/{local_tag}") != f"docker.io/library/{local_tag}" \
+                or annotations.get("org.opencontainers.image.ref.name", local_tag.rsplit(":", 1)[1]) != local_tag.rsplit(":", 1)[1]:
+            fail(f"names another image than {local_tag} in index.json")
+        manifest_descriptor, index_digest = top, None
+        if isinstance(top, dict) and top.get("mediaType") in OCI_INDEX_TYPES:
+            index_digest = top["digest"] if DIGEST_RE.fullmatch(str(top.get("digest"))) else None
+            nested = parse("the image index", archive.extractfile(blob(top, OCI_INDEX_TYPES)).read())
+            entries = nested.get("manifests") if isinstance(nested, dict) else None
+            if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict) \
+                    or (entries[0].get("platform") or {}).get("os") != "linux" \
+                    or (entries[0].get("platform") or {}).get("architecture") != "amd64":
+                fail("holds an image index that is not exactly one linux/amd64 image")
+            manifest_descriptor = entries[0]
+        manifest = parse("the image manifest", archive.extractfile(blob(manifest_descriptor, OCI_MANIFEST_TYPES)).read())
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("layers"), list) or not manifest["layers"]:
+            fail("has an image manifest without layers")
+        config_descriptor = manifest.get("config")
+        config = parse("the image config", archive.extractfile(blob(config_descriptor, OCI_CONFIG_TYPES)).read())
+        config_digest = config_descriptor["digest"]
+        if image_id not in (config_digest, top.get("digest")):
             fail(f"does not hold image {image_id}")
-        config = json.loads(config_bytes)
-        if (config.get("os"), config.get("architecture")) != ("linux", "amd64"):
-            fail(f"holds a {config.get('os')}/{config.get('architecture')} image, not linux/amd64")
-        found = {}
-        for layer in entry.get("Layers", []):
-            with tarfile.open(fileobj=archive.extractfile(archive.getmember(layer)), mode="r:*") as inner:
-                for member in inner:
-                    name = os.path.normpath(member.name).lstrip("/")
-                    if name in expected:
-                        found[name] = hashlib.sha256(inner.extractfile(member).read()).hexdigest() if member.isfile() else None
-        if found != expected:
-            fail(f"does not hold the tested files: expected {expected}, found {found}")
-    return config_digest
+        layers = manifest["layers"]
+        legacy = parse("manifest.json", read("manifest.json"))
+        if not isinstance(legacy, list) or len(legacy) != 1 or not isinstance(legacy[0], dict) \
+                or legacy[0].get("RepoTags") != [local_tag] or legacy[0].get("Config") != "blobs/sha256/" + config_digest[7:] \
+                or legacy[0].get("Layers") != ["blobs/sha256/" + str(layer.get("digest"))[7:] for layer in layers
+                                               if isinstance(layer, dict)]:
+            fail("has a manifest.json that does not name the same tag, config and layers as index.json")
+        if not isinstance(config, dict) or (config.get("os"), config.get("architecture")) != ("linux", "amd64"):
+            fail(f"holds a {clip(repr(config.get('os') if isinstance(config, dict) else None))} image, not linux/amd64")
+        run = config.get("config") or {}
+        if run.get("Cmd") != ["./CLIProxyAPI"] or run.get("Entrypoint") not in (None, []) or run.get("WorkingDir") != "/CLIProxyAPI":
+            fail("does not start ./CLIProxyAPI in /CLIProxyAPI")
+        diff_ids = (config.get("rootfs") or {}).get("diff_ids")
+        if (config.get("rootfs") or {}).get("type") != "layers" or not isinstance(diff_ids, list) or len(diff_ids) != len(layers):
+            fail("has a config whose layers differ from its manifest")
+
+        state, checked = {}, []
+        for descriptor, diff_id in zip(layers, diff_ids):
+            member = blob(descriptor, OCI_LAYER_TYPES)
+            compressed = OCI_LAYER_TYPES[descriptor["mediaType"]]
+            digest = hashlib.sha256()
+            with archive.extractfile(member) as raw:
+                stream = gzip.GzipFile(fileobj=raw) if compressed else raw
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            if "sha256:" + digest.hexdigest() != diff_id:
+                fail(f"has layer {descriptor['digest']} whose content differs from the config's {clip(repr(diff_id))}")
+            with archive.extractfile(member) as raw:
+                stream = gzip.GzipFile(fileobj=raw) if compressed else raw
+                try:
+                    with tarfile.open(fileobj=stream, mode="r|") as layer:
+                        apply_layer(state, layer)
+                except (tarfile.TarError, ValueError) as err:
+                    fail(f"has layer {descriptor['digest']} that cannot be read: {clip(str(err))}")
+            checked.append({"digest": descriptor["digest"], "diff_id": diff_id, "media_type": descriptor["mediaType"],
+                            "size": descriptor["size"]})
+
+    files = {}
+    if state.get(IMAGE_DIR, ("missing",))[0] != "dir":
+        fail(f"does not hold /{IMAGE_DIR} as a folder")
+    for name, (sha, executable) in expected.items():
+        kind, digest, mode = state.get(name, ("missing", None, 0))
+        if kind != "file" or digest != sha or executable != bool(mode & 0o111):
+            fail(f"does not hold the tested /{name}: found a {kind} with sha256 {digest} and mode {mode:o}")
+        files[name] = {"sha256": digest, "mode": f"{mode:04o}"}
+    return {"config_digest": config_digest, "manifest_digest": manifest_descriptor["digest"], "index_digest": index_digest,
+            "layers": checked, "files": files}
 
 
 class Builder:
@@ -753,8 +877,8 @@ class Builder:
             with open(target, "xb") as handle:
                 handle.write(data)
             os.chmod(target, mode)
-            expected[name] = hashlib.sha256(data).hexdigest()
-            if sha256_file(target) != expected[name]:
+            expected[name] = (hashlib.sha256(data).hexdigest(), bool(mode & 0o111))
+            if sha256_file(target) != expected[name][0]:
                 raise Stop("error", f"writing {target} changed its contents")
 
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -768,19 +892,37 @@ class Builder:
                            "--build-arg", f"REVISION={candidate}", "--tag", local_tag, "--load", context,
                            log=log, timeout=TIMEOUTS["image"])
         self.must(proc, log, "the runtime image build")
+        try:
+            return self.verify_and_record(candidate, replayed, local_tag, expected, stock_checks, patched_checks)
+        except BaseException:
+            # Leave no candidate-tagged image behind that the archive and receipt do not vouch for.
+            try:
+                self.docker("image", "rm", local_tag)
+            except Stop:
+                pass
+            raise
+
+    def verify_and_record(self, candidate, replayed, local_tag, expected, stock_checks, patched_checks):
+        a = self.args
         inspect = self.must(self.docker("image", "inspect", local_tag, capture=True), "docker.log", "docker image inspect")
-        info = json.loads(inspect)[0]
+        try:
+            info = json.loads(inspect)[0]
+        except (ValueError, IndexError, KeyError):
+            raise Stop("error", f"docker image inspect returned no image for {local_tag}")
         image_id = info.get("Id", "")
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        if not DIGEST_RE.fullmatch(image_id):
             raise Stop("error", f"docker image inspect returned no image ID for {local_tag}")
         if (info.get("Os"), info.get("Architecture")) != ("linux", "amd64"):
-            raise Stop("error", f"{local_tag} is {info.get('Os')}/{info.get('Architecture')}, not linux/amd64")
+            raise Stop("error", f"{local_tag} is {clip(str(info.get('Os')))}/{clip(str(info.get('Architecture')))}, not linux/amd64")
 
         saved = os.path.join(self.scratch, "image.tar")
         self.must(self.docker("save", "-o", saved, local_tag, timeout=TIMEOUTS["save"]), "docker.log", "docker save")
-        config_digest = verify_archive(saved, image_id, local_tag, expected)
+        image = verify_archive(saved, image_id, local_tag, expected)
         name = f"cliproxyapi-{a.tag}-soonest-reset-{candidate[:12]}.tar.gz"
-        with open(saved, "rb") as source, open(os.path.join(self.out, name), "xb") as raw, \
+        # The archive and receipt get their final names only once everything is checked, so
+        # a failed run leaves nothing that looks deployable.
+        partial = os.path.join(self.scratch, name)
+        with open(saved, "rb") as source, open(partial, "xb") as raw, \
                 gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as packed:
             shutil.copyfileobj(source, packed, 1 << 20)
         os.remove(saved)
@@ -801,17 +943,22 @@ class Builder:
                          "stock": summary(stock_checks, stock=True), "patched": summary(patched_checks)},
             "build": {"platform": PLATFORM, "go_image": self.go_image, "runtime_image": self.runtime_image,
                       "builder_files": {f: sha256_file(os.path.join(HERE, f)) for f in BUILDER_FILES}},
-            "binary": {"sha256": expected["CLIProxyAPI/CLIProxyAPI"], "version": a.tag, "commit": candidate,
+            "binary": {"sha256": expected["CLIProxyAPI/CLIProxyAPI"][0], "version": a.tag, "commit": candidate,
                        "build_date": self.build_date(candidate)},
-            "config_example_sha256": expected["CLIProxyAPI/config.example.yaml"],
-            "image": {"id": image_id, "config_digest": config_digest, "local_tag": local_tag,
-                      "os": "linux", "architecture": "amd64"},
-            "archive": {"file": name, "sha256": sha256_file(os.path.join(self.out, name)),
-                        "size": os.path.getsize(os.path.join(self.out, name))},
+            "config_example_sha256": expected["CLIProxyAPI/config.example.yaml"][0],
+            "image": {"id": image_id, "config_digest": image["config_digest"], "local_tag": local_tag,
+                      "os": "linux", "architecture": "amd64", "manifest_digest": image["manifest_digest"],
+                      "index_digest": image["index_digest"], "layers": image["layers"], "files": image["files"]},
+            "archive": {"file": name, "sha256": sha256_file(partial), "size": os.path.getsize(partial)},
             "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
-        with open(os.path.join(self.out, "receipt.json"), "x") as handle:
+        receipt_partial = os.path.join(self.scratch, "receipt.json")
+        with open(receipt_partial, "x") as handle:
             json.dump(receipt, handle, indent=2)
+        for source, target in ((partial, os.path.join(self.out, name)), (receipt_partial, os.path.join(self.out, "receipt.json"))):
+            if os.path.lexists(target):
+                raise Stop("error", f"{target} already exists")
+            os.rename(source, target)
         return receipt
 
 
