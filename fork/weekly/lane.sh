@@ -1,37 +1,55 @@
 #!/bin/sh
-# Usage: lane.sh <source-dir> <output-dir> <contract.py> <step>...
-# Steps: gofmt, build (needs VERSION, COMMIT and BUILD_DATE), contract, go-test.
-# Each step writes its exit code to <output-dir>/<step>.exit and its output to
-# <output-dir>/<step>.log; the builder on the host decides what they mean.
+# Usage: lane.sh <step>...  (gofmt, build, seal, contract, verify)
+# lane.Dockerfile runs gofmt and build as builder, seal and verify as root and contract as the
+# contract user. Each tool step writes <step>.log and <step>.exit; the builder on the host
+# decides what they mean.
 set -u
-src=$1
-out=$2
-contract=$3
-shift 3
-mkdir -p "$out"
-cd "$src" || exit 1
+# /go/bin comes first in the Go image and anyone may write it, so it is left out.
+PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 run() {
-  name=$1
-  limit=$2
-  shift 2
-  timeout --kill-after=30 "$limit" "$@" >"$out/$name.log" 2>&1
-  echo $? >"$out/$name.exit"
+  dir=$1
+  name=$2
+  limit=$3
+  shift 3
+  timeout --kill-after=30 "$limit" "$@" >"$dir/$name.log" 2>&1
+  echo $? >"$dir/$name.exit"
+}
+
+built() {
+  [ "$(cat /tmp/out/build.exit 2>/dev/null)" = 0 ]
 }
 
 for step in "$@"; do
   case $step in
-    gofmt) run gofmt 600 gofmt -l . ;;
+    gofmt)
+      mkdir -p /tmp/out
+      cd /app && run /tmp/out gofmt 600 gofmt -l . ;;
     # Same flags as the upstream Dockerfile, so the packaged binary matches an official build.
-    build) run build 1800 env CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
-      -ldflags="-s -w -X 'main.Version=$VERSION' -X 'main.Commit=$COMMIT' -X 'main.BuildDate=$BUILD_DATE'" \
-      -o "$out/CLIProxyAPI" ./cmd/server/ ;;
-    contract)
-      if [ "$(cat "$out/build.exit")" = 0 ]; then
-        run contract 1800 python3 -I "$contract" --binary "$out/CLIProxyAPI" \
-          --workdir "$(mktemp -d)/run" --report "$out/contract.json"
+    build)
+      mkdir -p /tmp/out /tmp/bin
+      cd /app && run /tmp/out build 1800 env CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
+        -ldflags="-s -w -X 'main.Version=$VERSION' -X 'main.Commit=$COMMIT' -X 'main.BuildDate=$BUILD_DATE'" \
+        -o /tmp/bin/CLIProxyAPI ./cmd/server/ ;;
+    # The contract user can read and run the sealed copies but not change them or their hashes.
+    seal)
+      install -d -m 0755 /opt/tested /opt/evidence
+      install -d -o contract -g contract -m 0700 /tmp/contract
+      if built; then
+        install -m 0555 /tmp/bin/CLIProxyAPI /opt/tested/CLIProxyAPI
+        install -m 0444 /tools/contract.py /opt/tested/contract.py
+        (cd /opt/tested && sha256sum CLIProxyAPI contract.py >sealed.sha256 && chmod 0444 sealed.sha256)
       fi ;;
-    go-test) run go-test 3600 go test -json -count=1 ./... ;;
+    contract)
+      if built; then
+        run /tmp/contract contract 1800 python3 -I /opt/tested/contract.py --binary /opt/tested/CLIProxyAPI \
+          --workdir "$(mktemp -d)/run" --report /tmp/contract/contract.json
+      fi ;;
+    verify)
+      if built; then
+        (cd /opt/tested && sha256sum CLIProxyAPI contract.py >/opt/evidence/after.sha256)
+      fi ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done

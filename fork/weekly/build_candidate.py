@@ -45,8 +45,8 @@ CONTRACT_CHECK_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a
 # The ranking checks that make soonest-reset what it is. A contract without them, or that
 # expects a release without the patch to pass them, cannot show that the patch is needed.
 CORE_CHECK_IDS = ("plain.earliest-weekly-reset", "affinity.earliest-weekly-reset")
-# Where lane.sh puts the binary that the contract runs; the report must name it.
-TESTED_BINARY = "/tmp/out/CLIProxyAPI"
+# Where lane.sh seals the binary that the contract runs; the report must name it.
+TESTED_BINARY = "/opt/tested/CLIProxyAPI"
 
 GO_MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
 
@@ -90,17 +90,28 @@ GO_PACKAGE_FAIL_RE = re.compile(r"FAIL(?:\t(\S+)\t[0-9.]+s)?")
 
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
-TIMEOUTS = {"git": 120, "fetch": 900, "lane": 3 * 3600, "image": 1800, "docker": 300, "save": 1800}
+TIMEOUTS = {"git": 120, "fetch": 900, "lane": 3 * 3600, "image": 1800, "docker": 300, "save": 1800,
+            "tests": 3600 + 600, "probe": 300}
+# The Docker client talks only to the local daemon, with an empty client configuration: no
+# registry credentials, proxies, contexts or Buildx builders from the caller's setup.
+DOCKER_HOST = "unix:///var/run/docker.sock"
+# go test runs in a container attached only to this network, which the operator creates once
+# (see README.md). The builder refuses to test unless Docker reports it internal with an
+# isolated gateway and the network check inside the test container finds no way out.
+TEST_NETWORK = "cliproxyapi-weekly-tests"
+TEST_USER = "10001:10001"
 # Upper bounds for files the lanes export, so a hostile or broken lane cannot exhaust memory.
-READ_LIMITS = {"exit": 64, "log": 64 << 20, "go-test.log": 1 << 30, "contract.json": 16 << 20, "binary": 512 << 20}
+READ_LIMITS = {"exit": 64, "hashes": 1024, "log": 64 << 20, "go-test.log": 1 << 30, "contract.json": 16 << 20,
+               "binary": 512 << 20}
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HERE = os.path.dirname(os.path.abspath(__file__))
-BUILDER_FILES = ("build_candidate.py", "lane.sh", "lane.Dockerfile", "runtime.Dockerfile")
+BUILDER_FILES = ("build_candidate.py", "lane.sh", "lane.Dockerfile", "runtime.Dockerfile", "netcheck.py")
 TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 PATCH_REF_RE = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
 PATH_RE = re.compile(r"/[A-Za-z0-9._/+-]*")
 UNPRINTABLE_RE = re.compile(r"[^\t\n\x20-\x7e]")
+SEALED_RE = re.compile(r"([0-9a-f]{64})  (CLIProxyAPI|contract\.py)")
 
 
 class Stop(Exception):
@@ -241,7 +252,9 @@ def describe(code):
 
 
 def read_lane(path):
-    def text(name, limit):
+    """Read a lane folder: the `checked` export of lane.Dockerfile and the go test files the
+    builder wrote next to it."""
+    def text(name, limit=READ_LIMITS["log"]):
         data = read_regular(path, name, limit)
         return None if data is None else data.decode("utf-8", "replace")
 
@@ -249,11 +262,56 @@ def read_lane(path):
         value = (text(name + ".exit", READ_LIMITS["exit"]) or "").strip()
         return int(value) if re.fullmatch(r"[0-9]{1,3}", value) else None
 
-    return {"path": path, "gofmt": code("gofmt"), "build": code("build"), "go_test": code("go-test"),
-            "go_test_log": text("go-test.log", READ_LIMITS["go-test.log"]) or "", "go_test_retry": None,
-            "contract": code("contract"), "report": text("contract.json", READ_LIMITS["contract.json"]),
-            "unformatted": sorted({line.strip() for line in (text("gofmt.log", READ_LIMITS["log"]) or "").splitlines()
-                                   if line.strip()})}
+    def hashes(name):
+        matches = [SEALED_RE.fullmatch(line) for line in (text(name, READ_LIMITS["hashes"]) or "").splitlines()]
+        found = {m.group(2): m.group(1) for m in matches if m}
+        return found if len(matches) == 2 and all(matches) and len(found) == 2 else None
+
+    binary = read_regular(path, "checked/tested/CLIProxyAPI", READ_LIMITS["binary"])
+    return {"path": path, "gofmt": code("checked/build/gofmt"), "build": code("checked/build/build"),
+            "contract": code("checked/contract/contract"),
+            "report": text("checked/contract/contract.json", READ_LIMITS["contract.json"]),
+            "binary_sha256": None if binary is None else hashlib.sha256(binary).hexdigest(),
+            "sealed": hashes("checked/tested/sealed.sha256"), "after_contract": hashes("checked/evidence/after.sha256"),
+            "unformatted": sorted({line.strip() for line in (text("checked/build/gofmt.log") or "").splitlines() if line.strip()}),
+            "go_test": code("go-test"), "go_test_log": text("go-test.log", READ_LIMITS["go-test.log"]) or "",
+            "go_test_retry": None}
+
+
+def seal_problems(lane, contract_sha256):
+    """Reasons the lane does not show that the contract ran the exported binary and the trusted
+    contract, unchanged from before to after its run."""
+    if lane["build"] != 0:
+        return []
+    if lane["sealed"] is None or lane["after_contract"] is None:
+        return ["the lane exported no complete hashes of the sealed binary and contract"]
+    problems = []
+    if lane["sealed"] != lane["after_contract"]:
+        problems.append("the sealed binary or contract changed while the contract ran")
+    if lane["sealed"]["contract.py"] != contract_sha256:
+        problems.append("the lane sealed another contract than the trusted one")
+    if lane["binary_sha256"] != lane["sealed"]["CLIProxyAPI"]:
+        problems.append("the exported binary differs from the one the contract ran")
+    return problems
+
+
+def test_network_problems(info):
+    """Reasons `docker network inspect` output does not describe an isolated internal network."""
+    if not isinstance(info, dict):
+        return ["docker network inspect returned no network"]
+    options = info.get("Options") or {}
+    problems = []
+    if info.get("Driver") != "bridge":
+        problems.append(f"its driver is {clip(repr(info.get('Driver')))}, not bridge")
+    if info.get("Internal") is not True:
+        problems.append("it is not internal")
+    if options.get("com.docker.network.bridge.gateway_mode_ipv4") != "isolated":
+        problems.append("its IPv4 gateway mode is not isolated, so the host has an address on it")
+    if info.get("EnableIPv6") and options.get("com.docker.network.bridge.gateway_mode_ipv6") != "isolated":
+        problems.append("it has IPv6 without an isolated IPv6 gateway mode")
+    if info.get("Containers"):
+        problems.append(f"containers are attached to it: {clip(repr(sorted(info['Containers'])))}")
+    return problems
 
 
 def go_status(line, test):
@@ -634,6 +692,8 @@ class Builder:
         self.scratch = os.path.join(self.out, "scratch")
         self.repo = os.path.join(self.scratch, "repo")
         self.logs = os.path.join(self.out, "logs")
+        self.tools = os.path.join(self.scratch, "builder")
+        self.docker_config = os.path.join(self.scratch, "docker")
         self.stage = "verify"
         self.schemes = sorted({url.split("://", 1)[0] for url in (OFFICIAL_URL, FORK_URL)})
 
@@ -671,8 +731,27 @@ class Builder:
         proc = self.run(cmd, "git.log", timeout, capture=True, env=env, cwd=self.repo)
         return self.must(proc, "git.log", "git " + args[0]) if check else proc
 
+    def docker_env(self):
+        return {"PATH": SAFE_PATH, "HOME": self.docker_config, "DOCKER_CONFIG": self.docker_config,
+                "DOCKER_HOST": DOCKER_HOST, "LC_ALL": "C", "TZ": "UTC"}
+
     def docker(self, *args, log="docker.log", timeout=TIMEOUTS["docker"], capture=False):
-        return self.run(["docker", *args], log, timeout, capture=capture, env=dict(os.environ))
+        return self.run(["docker", *args], log, timeout, capture=capture, env=self.docker_env())
+
+    def snapshot_tools(self):
+        """Copy the builder's own files once, so every step uses, and the receipt hashes, the same
+        bytes even if the checkout changes during the run; and give Docker an empty client config."""
+        os.makedirs(self.tools)
+        self.tool_hashes = {}
+        for name in BUILDER_FILES:
+            with open(os.path.join(HERE, name), "rb") as source:
+                data = source.read()
+            with open(os.path.join(self.tools, name), "xb") as copy:
+                copy.write(data)
+            self.tool_hashes[name] = hashlib.sha256(data).hexdigest()
+        os.makedirs(self.docker_config, mode=0o700)
+        with open(os.path.join(self.docker_config, "config.json"), "x") as handle:
+            handle.write("{}")
 
     def remote_refs(self, url, refs, timeout=TIMEOUTS["fetch"]):
         lines = self.git("ls-remote", url, *refs, timeout=timeout).splitlines()
@@ -682,6 +761,7 @@ class Builder:
         a = self.args
         os.makedirs(os.path.join(self.scratch, "home"))
         os.makedirs(self.repo)
+        self.snapshot_tools()
         self.git("init", "--quiet", "--template=")
         if version(a.tag) < version(a.patch_base_tag):
             raise Stop("refused", f"{a.tag} is older than the patch base {a.patch_base_tag}")
@@ -745,6 +825,7 @@ class Builder:
                        "fork/weekly/runtime.Dockerfile against it and update UPSTREAM_DOCKERFILE_SHA256")
 
         self.stage = "stock"
+        self.check_test_network()
         self.go_image = self.resolve(GO_IMAGE)
         self.runtime_image = self.resolve(RUNTIME_IMAGE)
         stock = self.lane("stock", a.upstream_commit)
@@ -760,10 +841,11 @@ class Builder:
         self.stage = "patched"
         patched = self.lane("patched", candidate)
         patched_checks = check_patched(patched, stock, stock_checks)
-        binary = check_binary(patched["path"], "CLIProxyAPI", candidate)
+        binary = check_binary(patched["path"], "checked/tested/CLIProxyAPI", candidate)
 
         self.stage = "package"
-        receipt = self.package(candidate, replayed, binary, config_example, stock_checks, patched_checks)
+        receipt = self.package(candidate, replayed, binary, config_example, stock_checks, patched_checks,
+                               {"stock": self.evidence(stock), "patched": self.evidence(patched)})
         return "candidate", f"candidate {candidate} for {a.tag} is image {receipt['image']['id']}", {"receipt": "receipt.json"}
 
     def regular_blob(self, commit, path, modes=("100644",)):
@@ -795,7 +877,8 @@ class Builder:
             raise Stop("refused", f"{label} contains {', '.join(found)}; the builder does not support .gitattributes")
 
     def resolve(self, ref):
-        proc = self.docker("buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", ref, capture=True)
+        proc = self.docker("buildx", "imagetools", "inspect", "--builder", "default", "--format", "{{json .Manifest}}", ref,
+                           capture=True)
         try:
             digest = json.loads(self.must(proc, "docker.log", f"resolving {ref}")).get("digest", "")
         except (ValueError, AttributeError):
@@ -808,7 +891,7 @@ class Builder:
         return self.git("log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", commit)
 
     def lane(self, name, commit):
-        print(f"== {name} lane: gofmt, build, go test and contract for {commit}", flush=True)
+        print(f"== {name} lane: gofmt, build and contract, then go test, for {commit}", flush=True)
         context = os.path.join(self.scratch, name)
         os.makedirs(os.path.join(context, "src"))
         archive = context + ".tar"
@@ -816,32 +899,121 @@ class Builder:
         self.must(self.run(["tar", "-x", "-f", archive, "-C", os.path.join(context, "src")], "git.log", TIMEOUTS["git"],
                            env={"PATH": SAFE_PATH, "LC_ALL": "C"}), "git.log", "unpacking the source")
         os.remove(archive)
-        for tool, source in (("lane.sh", os.path.join(HERE, "lane.sh")), ("contract.py", self.contract)):
+        for tool, source in (("lane.sh", os.path.join(self.tools, "lane.sh")), ("contract.py", self.contract),
+                             ("netcheck.py", os.path.join(self.tools, "netcheck.py"))):
             shutil.copyfile(source, os.path.join(context, tool))
             # COPY keeps this mode, and the lane's unprivileged users must read the root-owned copies.
             os.chmod(os.path.join(context, tool), 0o644)
         dest = os.path.join(self.out, name)
-        self.lane_build(context, "result", dest, commit, f"{name}-lane.log")
+        os.makedirs(dest)
+        self.lane_build(context, commit, f"{name}-checked.log", "--target", "checked",
+                        "--output", f"type=local,dest={os.path.join(dest, 'checked')}")
         lane = read_lane(dest)
-        lane["name"] = name
-        lane["flake_sources"] = {path: self.blob_id(commit, path) for f in KNOWN_FLAKES for path in f["sources"]}
-        flakes = known_flakes_only(lane["go_test_log"], lane["go_test"], name, lane["flake_sources"])[0] \
-            if lane["go_test"] else None
-        if flakes:
-            print(f"== {name} lane: go test failed only with known upstream flakes {flakes}; "
-                  "running the full suite once more", flush=True)
-            retry = dest + "-retry"
-            self.lane_build(context, "retest-result", retry, commit, f"{name}-retry.log")
-            lane["go_test_retry"] = read_lane(retry)["go_test"]
+        sealing = seal_problems(lane, sha256_file(self.contract))
+        if sealing:
+            raise Stop("error", f"the {name} lane's contract evidence does not hold: {'; '.join(sealing)}; see {dest}")
+        lane.update(name=name, commit=commit, flakes=None, probes=[],
+                    flake_sources={path: self.blob_id(commit, path) for f in KNOWN_FLAKES for path in f["sources"]})
+        if lane["build"] != 0:
+            return lane
+
+        image = f"{IMAGE_REPOSITORY}-tests:{name}-{commit[:12]}-{os.urandom(3).hex()}"
+        self.lane_build(context, commit, f"{name}-tests-image.log", "--target", "tests", "--tag", image, "--load")
+        try:
+            self.go_test(image, lane, "go-test")
+            if lane["go_test"]:
+                lane["flakes"] = known_flakes_only(lane["go_test_log"], lane["go_test"], name, lane["flake_sources"])[0]
+            if lane["flakes"]:
+                print(f"== {name} lane: go test failed only with known upstream flakes {lane['flakes']}; "
+                      "running the full suite once more", flush=True)
+                lane["go_test_retry"] = self.go_test(image, lane, "go-test-retry")
+        finally:
+            try:
+                self.docker("image", "rm", image)
+            except Stop:
+                pass
         return lane
 
-    def lane_build(self, context, target, dest, commit, log):
-        proc = self.docker("buildx", "build", "--platform", PLATFORM, "--no-cache", "--provenance=false", "--sbom=false",
-                           "--progress=plain", "--file", os.path.join(HERE, "lane.Dockerfile"), "--target", target,
+    def lane_build(self, context, commit, log, *options):
+        proc = self.docker("buildx", "build", "--builder", "default", "--platform", PLATFORM, "--no-cache",
+                           "--provenance=false", "--sbom=false", "--progress=plain",
+                           "--file", os.path.join(self.tools, "lane.Dockerfile"),
                            "--build-arg", f"GO_IMAGE={self.go_image}", "--build-arg", f"VERSION={self.args.tag}",
                            "--build-arg", f"COMMIT={commit}", "--build-arg", f"BUILD_DATE={self.build_date(commit)}",
-                           "--output", f"type=local,dest={dest}", context, log=log, timeout=TIMEOUTS["lane"])
-        self.must(proc, log, f"the {os.path.basename(dest)} lane build")
+                           *options, context, log=log, timeout=TIMEOUTS["lane"])
+        self.must(proc, log, f"the {os.path.basename(context)} lane build ({log})")
+
+    def check_test_network(self):
+        proc = self.docker("network", "inspect", "--format", "{{json .}}", TEST_NETWORK, capture=True)
+        if proc.returncode != 0:
+            raise Stop("error", f"Docker has no network {TEST_NETWORK} for go test; create it as README.md describes")
+        try:
+            info = json.loads(proc.stdout)
+        except ValueError:
+            info = None
+        problems = test_network_problems(info)
+        if problems:
+            raise Stop("error", f"the go test network {TEST_NETWORK} is not proven isolated: {'; '.join(problems)}")
+
+    def test_container(self, image, label, command, timeout, output):
+        """Run command in a new container from image on the test network, with stdout and stderr
+        in the new file output, then remove the container, so that it has left the network before
+        the next check. Returns the exit code."""
+        name = f"cliproxyapi-weekly-{label}-{os.urandom(4).hex()}"
+        cmd = ["docker", "run", "--name", name, "--pull", "never", "--network", TEST_NETWORK, "--user", TEST_USER,
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", image, *command]
+        try:
+            with open(output, "xb") as handle:
+                return subprocess.run(cmd, cwd=self.scratch, env=self.docker_env(), stdin=subprocess.DEVNULL,
+                                      stdout=handle, stderr=subprocess.STDOUT, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            raise Stop("error", f"{label} in container {name} ran longer than {timeout}s and was stopped")
+        except OSError as err:
+            raise Stop("error", f"cannot run docker: {err}")
+        finally:
+            self.docker("rm", "--force", name)
+
+    def go_test(self, image, lane, label):
+        """Run go test once in a fresh container on the test network, after checking that network
+        from inside the same kind of container. Writes <label>.log and <label>.exit into the lane."""
+        self.check_test_network()
+        probe = os.path.join(lane["path"], label + "-netcheck.json")
+        code = self.test_container(image, label + "-netcheck", ["python3", "-I", "/tools/netcheck.py"], TIMEOUTS["probe"], probe)
+        try:
+            result = json.loads(read_regular(lane["path"], label + "-netcheck.json", READ_LIMITS["log"]) or b"")
+        except ValueError:
+            result = None
+        if code != 0 or not isinstance(result, dict) or result.get("isolated") is not True:
+            problems = result.get("problems") if isinstance(result, dict) else None
+            raise Stop("error", f"the go test container is not proven isolated on {TEST_NETWORK}: "
+                       f"{clip(repr(problems)) if problems else describe(code)}; see {probe}")
+        lane["probes"].append({"network": TEST_NETWORK, "isolated": True})
+
+        command = ["timeout", "--kill-after=30", "3600", "go", "test", "-json", "-count=1", "./..."]
+        code = self.test_container(image, label, command, TIMEOUTS["tests"], os.path.join(lane["path"], label + ".log"))
+        with open(os.path.join(lane["path"], label + ".exit"), "x") as handle:
+            handle.write(f"{code}\n")
+        if label == "go-test":
+            lane.update(go_test=code, go_test_log=(read_regular(lane["path"], "go-test.log", READ_LIMITS["go-test.log"])
+                                                   or b"").decode("utf-8", "replace"))
+        return code
+
+    def evidence(self, lane):
+        """Concise proof of what the lane ran, for the receipt."""
+        def digest(name, limit=READ_LIMITS["log"]):
+            data = read_regular(lane["path"], name, limit)
+            return None if data is None else hashlib.sha256(data).hexdigest()
+
+        repeat = None if lane["go_test_retry"] is None else {
+            "exit": lane["go_test_retry"], "log_sha256": digest("go-test-retry.log", READ_LIMITS["go-test.log"])}
+        return {"commit": lane["commit"],
+                "gofmt": {"exit": lane["gofmt"], "log_sha256": digest("checked/build/gofmt.log")},
+                "build": {"exit": lane["build"], "log_sha256": digest("checked/build/build.log")},
+                "binary_sha256": lane["binary_sha256"], "sealed": lane["sealed"], "after_contract": lane["after_contract"],
+                "contract": {"exit": lane["contract"], "log_sha256": digest("checked/contract/contract.log"),
+                             "report_sha256": digest("checked/contract/contract.json", READ_LIMITS["contract.json"])},
+                "go_test": {"exit": lane["go_test"], "log_sha256": digest("go-test.log", READ_LIMITS["go-test.log"]),
+                            "network": lane["probes"], "known_flakes": lane["flakes"] or [], "repeat": repeat}}
 
     def replay(self):
         a = self.args
@@ -865,7 +1037,7 @@ class Builder:
         self.git("update-ref", "refs/heads/candidate", candidate)
         return candidate, replayed
 
-    def package(self, candidate, replayed, binary, config_example, stock_checks, patched_checks):
+    def package(self, candidate, replayed, binary, config_example, stock_checks, patched_checks, lanes):
         a = self.args
         print("== package the tested binary", flush=True)
         context = os.path.join(self.scratch, "runtime")
@@ -886,14 +1058,15 @@ class Builder:
         if self.docker("image", "inspect", local_tag, capture=True).returncode == 0:
             raise Stop("error", f"local tag {local_tag} already exists; it is never overwritten")
         log = "runtime-image.log"
-        proc = self.docker("buildx", "build", "--platform", PLATFORM, "--no-cache", "--provenance=false", "--sbom=false",
-                           "--progress=plain", "--file", os.path.join(HERE, "runtime.Dockerfile"),
+        proc = self.docker("buildx", "build", "--builder", "default", "--platform", PLATFORM, "--no-cache",
+                           "--provenance=false", "--sbom=false", "--progress=plain",
+                           "--file", os.path.join(self.tools, "runtime.Dockerfile"),
                            "--build-arg", f"RUNTIME_IMAGE={self.runtime_image}", "--build-arg", f"VERSION={a.tag}",
                            "--build-arg", f"REVISION={candidate}", "--tag", local_tag, "--load", context,
                            log=log, timeout=TIMEOUTS["image"])
         self.must(proc, log, "the runtime image build")
         try:
-            return self.verify_and_record(candidate, replayed, local_tag, expected, stock_checks, patched_checks)
+            return self.verify_and_record(candidate, replayed, local_tag, expected, stock_checks, patched_checks, lanes)
         except BaseException:
             # Leave no candidate-tagged image behind that the archive and receipt do not vouch for.
             try:
@@ -902,7 +1075,7 @@ class Builder:
                 pass
             raise
 
-    def verify_and_record(self, candidate, replayed, local_tag, expected, stock_checks, patched_checks):
+    def verify_and_record(self, candidate, replayed, local_tag, expected, stock_checks, patched_checks, lanes):
         a = self.args
         inspect = self.must(self.docker("image", "inspect", local_tag, capture=True), "docker.log", "docker image inspect")
         try:
@@ -942,7 +1115,8 @@ class Builder:
             "contract": {"path": CONTRACT_PATH, "sha256": sha256_file(self.contract),
                          "stock": summary(stock_checks, stock=True), "patched": summary(patched_checks)},
             "build": {"platform": PLATFORM, "go_image": self.go_image, "runtime_image": self.runtime_image,
-                      "builder_files": {f: sha256_file(os.path.join(HERE, f)) for f in BUILDER_FILES}},
+                      "builder_files": self.tool_hashes, "docker_host": DOCKER_HOST, "test_network": TEST_NETWORK},
+            "lanes": lanes,
             "binary": {"sha256": expected["CLIProxyAPI/CLIProxyAPI"][0], "version": a.tag, "commit": candidate,
                        "build_date": self.build_date(candidate)},
             "config_example_sha256": expected["CLIProxyAPI/config.example.yaml"][0],

@@ -9,11 +9,49 @@ independent step verifies the candidate before any release or deployment.
 ## Requirements
 
 The controller needs Python 3 (the tests ran on 3.12 and 3.14), Git, GNU tar
-and Docker with Buildx.
-The Buildx builder must build `linux/amd64` and support `RUN --network=none`
-(any current BuildKit). The run needs HTTPS access to GitHub, Docker Hub, the
-Debian mirrors and the Go module proxy. The builder uses no Git credentials,
-no user Git configuration and no Git hooks.
+and Docker Engine 28.0 or later on `linux/amd64`, with the Buildx plugin
+installed as a system CLI plugin (for example the `docker-buildx-plugin`
+package). The user running the builder must be able to use the daemon at
+`unix:///var/run/docker.sock`.
+
+The builder gives Docker a fixed environment: that local socket, an empty
+client configuration and no proxy variables. Registry logins, proxies,
+contexts and Buildx builders from the caller's setup never apply. It builds
+with Buildx's `default` builder, which is the daemon's own BuildKit. Docker Hub
+is pulled anonymously.
+
+Downloads (GitHub, Docker Hub, the Debian mirrors and the Go module proxy) run
+on the daemon's normal networks. gofmt, the build and the contract run with no
+network at all. `go test` runs only on the test network described next. The
+builder uses no Git credentials, no user Git configuration and no Git hooks.
+
+### Test network
+
+The upstream WebRTC tests need a network interface other than loopback, so
+`go test` cannot run with no network. It runs in a container attached only to
+a Docker network named `cliproxyapi-weekly-tests`, which an operator creates
+once on the controller:
+
+```sh
+docker network create --driver bridge --internal \
+  --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
+  cliproxyapi-weekly-tests
+```
+
+`--internal` gives the network no route out. The `isolated` gateway mode
+(Docker Engine 28.0 and later) leaves the host without an address on it, so
+containers on it cannot reach services on the host either. Attach nothing else
+to this network, and do not enable IPv6 on it.
+
+The builder refuses to run `go test` unless `docker network inspect` shows
+this network as an internal bridge network with the isolated IPv4 gateway mode
+and no containers attached. Before each `go test` run it also runs
+`netcheck.py` in a container on the network, with the same image and options
+as the tests. That check must find an IPv4 network on a non-loopback interface
+and no default route, no IPv6 address, no DNS answer for a public name, no TCP
+connection to public addresses, no answer from the network's gateway address
+and no other host in the neighbor table. When any of this fails, the run stops
+with `error` and runs no tests.
 
 ## Usage
 
@@ -57,17 +95,29 @@ The builder reads the contract, the upstream `Dockerfile` and the packaged
 regular files, such as a symlink. It reads lane results only as regular files
 of bounded size and never follows a symlink or opens a FIFO in them.
 5. Stock lane. Builds the official tag in a Docker build (`lane.Dockerfile`)
-   from a fresh `git archive`: dependencies download first, then gofmt, the
-   build and the contract run with no network, then `go test -json ./...`
-   runs last. A test failure gets one full repeat of the suite only under the
-   rule in "Known upstream flakes". If stock passes the full contract, the
-   builder stops with `stock-passes`.
+   from a fresh `git archive`. Dependencies download first. Then, with no
+   network, gofmt and the build run as an unprivileged user, a root step
+   copies the binary and the contract into a folder that only root can
+   change and records their hashes, the contract runs as a second
+   unprivileged user against those copies, and a last root step hashes them
+   again. The build exports only these results. The builder then loads the
+   source stage (`tests`) as a temporary image and runs `go test -json ./...`
+   in a new container from it on the test network, without capabilities, as
+   the unprivileged user and with no mounts, and removes the image
+   afterwards. The tests never share a filesystem with the checked binary or
+   the contract results. A test failure gets one full repeat of the suite
+   only under the rule in "Known upstream flakes". If stock passes the full
+   contract, the builder stops with `stock-passes`.
 6. Replays the patch commits onto the tag with `git cherry-pick -x`. A
    conflict stops the run and names the commit and the conflicting paths.
 7. Patched lane. The same build for the replayed commit. It must keep gofmt as
    clean as stock, build, pass `go test -json ./...` under the same repeat
    rule and pass every contract check, and the contract must run the same
    checks as on stock.
+
+In both lanes the builder stops with `error` unless the exported binary, the
+hashes recorded before the contract ran and the hashes after it all agree, and
+the sealed contract is the one read from the patch tip.
 8. Packages the exact binary that the patched lane tested into
    `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
    `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
@@ -138,7 +188,11 @@ check IDs, names and expected outcomes as on stock.
   digests, hashes of the builder files, binary hash and version metadata,
   image ID, config digest and local tag, the manifest and index digests, the
   ordered layers with their digests and diff IDs, the checked files with
-  their hashes and modes, and the archive name, size and SHA-256. The
+  their hashes and modes, the archive name, size and SHA-256, and per lane
+  (`lanes`) the exit codes and log hashes of each step, the exported, sealed
+  and after-contract hashes, the contract report hash, the test network
+  check, the known flakes that earned a repeat and the repeat's exit code and
+  log hash. The
   archive and the receipt get their names only after every check passed, so
   a failed run leaves neither. A run that fails after loading the image
   removes its unique tag again.
@@ -146,12 +200,15 @@ check IDs, names and expected outcomes as on stock.
   gzipped `docker save` archive. Load it with `docker load -i`.
 - `candidate.bundle` (candidate only), a Git bundle of the candidate branch
   on top of the official tag, for review.
-- `stock/` and `patched/` with each lane's step logs, exit codes, contract
-  report and binary, and `logs/` with the Git, Docker and build logs.
-  `go-test.log` holds the `go test -json` events (about 120 MB for v8.1.20).
-  After a repeat,
-  `stock-retry/` or `patched-retry/` holds the repeat's log and exit code, and
-  the first run's log stays as it was.
+- `stock/` and `patched/` for each lane. `checked/` is what the Docker build
+  exported: `build/` (gofmt and build logs and exit codes), `tested/` (the
+  binary and contract the contract ran, with `sealed.sha256`), `evidence/`
+  (`after.sha256`) and `contract/` (log, exit code and `contract.json`).
+  Next to it are `go-test.log` with the `go test -json` events (about 120 MB
+  for v8.1.20), `go-test.exit` and `go-test-netcheck.json`, and after a
+  repeat `go-test-retry.log`, `go-test-retry.exit` and
+  `go-test-retry-netcheck.json`. The first run's log stays as it was.
+- `logs/` with the Git, Docker and build logs.
 
 The image keeps its unique local tag
 `cliproxyapi-soonest-reset-candidate:<tag>-<commit>-<time>-<random>` so that it
@@ -181,8 +238,8 @@ commit and tree.
 `KNOWN_FLAKES` in `build_candidate.py` lists upstream tests that failed
 intermittently on unchanged official v8.1.20, each with the exact failure line
 it showed. When a lane's `go test` exits 1 and every failed test is one of
-them, the builder runs `go test -json ./...` once more in full in a fresh
-container (`retest` in `lane.Dockerfile`). The lane passes only if that repeat
+them, the builder runs `go test -json ./...` once more in full in a new
+container from the same test image, after checking the test network again. The lane passes only if that repeat
 passes. The binary and contract result stay those of the first run, and the
 first run's log is kept.
 
@@ -226,9 +283,9 @@ for the two real failures and for crashes next to them.
 
 ## Known causes of failure
 
-- `go test ./...` needs a network interface other than loopback for the
-  upstream WebRTC tests, so it runs on the build network. Module downloads
-  stay disabled with `GOPROXY=off`.
+- A missing or changed test network, or a Docker update that gives the test
+  container an IPv6 address or a route out, stops the run before any test
+  runs. Fix the network rather than the check.
 - An upstream flake outside the list above gives `stock-failed` or
   `patched-failed`. One seen once, but not reproduced in 50 repeats, is
   `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`, which
