@@ -387,3 +387,94 @@ func TestManagerSoonestResetOlderStreamKeepsNewerQuota(t *testing.T) {
 		t.Fatalf("after the older stream ended served %q, want c: the stream's earlier 24h headers replaced b's newer 60h reset", got)
 	}
 }
+
+func TestManagerSoonestResetUsedUpTopTierYieldsToLowerTier(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	now := time.Now()
+	snapshot := func(weeklyIn time.Duration, fiveHourStatus string) map[string]string {
+		return map[string]string{
+			"Anthropic-Ratelimit-Unified-Status":    fiveHourStatus,
+			"Anthropic-Ratelimit-Unified-5h-Status": fiveHourStatus,
+			"Anthropic-Ratelimit-Unified-5h-Reset":  strconv.FormatInt(now.Add(time.Hour).Unix(), 10),
+			"Anthropic-Ratelimit-Unified-7d-Status": "allowed",
+			"Anthropic-Ratelimit-Unified-7d-Reset":  strconv.FormatInt(now.Add(weeklyIn).Unix(), 10),
+		}
+	}
+	tests := []struct {
+		name      string
+		high, low map[string]string
+		want      []string
+		wantErr   bool
+	}{
+		{name: "a used-up top tier yields to a usable lower tier", high: snapshot(24*time.Hour, "rejected"), low: snapshot(48*time.Hour, "allowed"), want: []string{"low"}},
+		{name: "a usable top tier keeps priority over an earlier lower-tier reset", high: snapshot(96*time.Hour, "allowed"), low: snapshot(time.Hour, "allowed"), want: []string{"high"}},
+		{name: "when every tier is used up the top tier is still tried", high: snapshot(24*time.Hour, "rejected"), low: snapshot(time.Hour, "rejected"), want: []string{"high"}, wantErr: true},
+	}
+	for _, mode := range []string{"plain", "session-affinity", "session-affinity-without-session"} {
+		for i, tt := range tests {
+			t.Run(mode+"/"+tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				prefix := "soonest-reset-tier-" + mode + "-" + strconv.Itoa(i) + "-"
+				model := "claude-soonest-reset-tier-" + mode + "-" + strconv.Itoa(i)
+				var selector Selector = &SoonestResetSelector{}
+				if mode != "plain" {
+					affinity := NewSessionAffinitySelector(selector)
+					t.Cleanup(affinity.Stop)
+					selector = affinity
+				}
+				manager := NewManager(nil, selector, nil)
+				manager.SetRetryConfig(0, 0, 1)
+
+				snapshots := map[string]map[string]string{"high": tt.high, "low": tt.low}
+				var mu sync.Mutex
+				var attempts []string
+				manager.RegisterExecutor(&mockCustomErrorExecutor{
+					identifier: "claude",
+					executeFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+						tier := strings.TrimPrefix(auth.ID, prefix)
+						mu.Lock()
+						attempts = append(attempts, tier)
+						mu.Unlock()
+						headers := http.Header{}
+						for name, value := range snapshots[tier] {
+							headers.Set(name, value)
+						}
+						internallogging.SetResponseHeaders(ctx, headers)
+						if snapshots[tier]["Anthropic-Ratelimit-Unified-5h-Status"] == "rejected" {
+							return cliproxyexecutor.Response{}, soonestResetSparseLimitError{retryAfter: time.Hour}
+						}
+						return cliproxyexecutor.Response{Payload: []byte(tier)}, nil
+					},
+				})
+				for tier, priority := range map[string]string{"high": "10", "low": "0"} {
+					id := prefix + tier
+					registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+					auth := &Auth{ID: id, Provider: "claude", Status: StatusActive, Attributes: map[string]string{"priority": priority},
+						Quota: QuotaState{ObservedAt: now.Add(-time.Minute), Signals: snapshots[tier]}}
+					if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+						t.Fatalf("Register(%s) error = %v", id, errRegister)
+					}
+				}
+
+				opts := cliproxyexecutor.Options{Metadata: map[string]any{}}
+				if mode == "session-affinity" {
+					opts.Headers = http.Header{"X-Session-Id": {"new-session"}}
+				}
+				response, errExecute := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: model}, opts)
+				if !slices.Equal(attempts, tt.want) {
+					t.Fatalf("upstream attempts = %v, want %v (max-retry-credentials 1)", attempts, tt.want)
+				}
+				if tt.wantErr {
+					if errExecute == nil {
+						t.Fatalf("Execute() = %q, want the top tier's 429", response.Payload)
+					}
+					return
+				}
+				if errExecute != nil || string(response.Payload) != tt.want[0] {
+					t.Fatalf("Execute() = %q, %v; want %s", response.Payload, errExecute, tt.want[0])
+				}
+			})
+		}
+	}
+}

@@ -25,6 +25,41 @@ func quotaObservationSkipped(ctx context.Context) bool {
 	return skipped
 }
 
+// soonestResetPriorityTier narrows candidates to the highest priority tier that holds a
+// credential Claude has not reported used up. Such a credential would answer with a 429, and
+// with max-retry-credentials 1 that answer would be the request's only attempt. When every
+// tier is used up, the highest one stays. Codex and other providers never make a tier yield.
+func soonestResetPriorityTier(auths []*Auth, now time.Time) []*Auth {
+	best, found := 0, false
+	for _, candidate := range auths {
+		if candidate == nil || (isClaudeProvider(candidate.Provider) && soonestResetWindows(candidate, now).exhausted) {
+			continue
+		}
+		if priority := authPriority(candidate); !found || priority > best {
+			best, found = priority, true
+		}
+	}
+	if !found {
+		return highestPriorityAuths(auths)
+	}
+	tier := make([]*Auth, 0, len(auths))
+	for _, candidate := range auths {
+		if candidate != nil && authPriority(candidate) == best {
+			tier = append(tier, candidate)
+		}
+	}
+	return tier
+}
+
+// fallbackPriorityTier narrows the candidates of a selection without a usable binding to the
+// highest available priority tier. soonest-reset gets every tier and chooses its own.
+func (s *SessionAffinitySelector) fallbackPriorityTier(available []*Auth) []*Auth {
+	if _, soonestReset := s.fallback.(*SoonestResetSelector); soonestReset {
+		return available
+	}
+	return highestPriorityAuths(available)
+}
+
 // soonestResetWindows reads candidate's quota snapshot for soonest-reset. A Claude snapshot
 // that another account answered is not used at all. A Claude snapshot without a valid weekly
 // reset, such as a 429 carrying only Retry-After, is ranked by the weekly reset retained from

@@ -15,10 +15,12 @@ import (
 // SoonestResetSelector spends the credential whose weekly usage window resets soonest,
 // until it cools down or one of its usage windows runs out, then moves to the next.
 //
-// Candidates are narrowed exactly like FillFirstSelector (highest available priority tier,
+// Candidates are narrowed like FillFirstSelector (highest available priority tier,
 // cooldowns respected, websocket-capable Codex credentials preferred for websocket
-// downstreams) and then ranked by the passive quota snapshot each credential carries in
-// Quota.Signals (Claude anthropic-ratelimit-unified-* and Codex x-codex-* headers):
+// downstreams), except that a tier whose credentials Claude all reported used up yields to
+// the next tier down (see soonestResetPriorityTier). They are then ranked by the passive
+// quota snapshot each credential carries in Quota.Signals (Claude
+// anthropic-ratelimit-unified-* and Codex x-codex-* headers):
 //
 //  1. Credentials with a used-up window that has not reset yet sort last. They are still
 //     picked when nothing else is left, so upstream can confirm the limit.
@@ -60,10 +62,11 @@ const maxSoonestResetProbeEntries = 4096
 func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	_ = opts
 	now := time.Now()
-	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
+	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, now)
 	if err != nil {
 		return nil, err
 	}
+	available = soonestResetPriorityTier(available, now)
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	return s.pickReserving(rotationKey(provider, model), available, now, !quotaObservationSkipped(ctx)), nil
 }
