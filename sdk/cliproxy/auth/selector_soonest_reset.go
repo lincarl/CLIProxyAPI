@@ -46,9 +46,28 @@ type SoonestResetSelector struct {
 	// probes records, per credential ID, that its probe for an unknown weekly reset was
 	// spent, with the weekly-window rollover last probed for, per window.
 	probes map[string]map[quotaWindowID]time.Time
-	// probedAccounts records the Claude account each probe was spent on. A credential that
-	// now belongs to another account is probed again.
-	probedAccounts map[string]claudeAccountIdentity
+	// probedAccounts records the provider, and for Claude the account, each probe was spent
+	// on. A credential that now belongs to another provider or account is probed again.
+	probedAccounts map[string]probedAccount
+}
+
+// probedAccount is the provider, and for Claude the account, a probe was spent on.
+type probedAccount struct {
+	provider string
+	claude   claudeAccountIdentity
+}
+
+func probedAccountOf(auth *Auth) probedAccount {
+	account := probedAccount{provider: strings.ToLower(strings.TrimSpace(auth.Provider))}
+	if isClaudeProvider(auth.Provider) {
+		account.claude = claudeAccountIdentityOf(auth)
+	}
+	return account
+}
+
+// replacedBy reports that other is another provider or Claude account.
+func (p probedAccount) replacedBy(other probedAccount) bool {
+	return p.provider != other.provider || p.claude.conflicts(other.claude)
 }
 
 // maxSoonestResetProbeEntries bounds the probe record. Records of removed credentials are
@@ -73,8 +92,9 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 
 // ForgetAuthUpTo forgets the probe record of a removed credential. The Manager also calls it,
 // with the credential's current generation as maxGen, when an update disables a credential,
-// sets its weight to zero or moves it to another executor. soonest-reset ignores weight, and a
-// re-enabled credential keeps its spent probe, so only a removal, which forgets every
+// sets its weight to zero or moves it to another executor. soonest-reset ignores weight, a
+// re-enabled credential keeps its spent probe, and a credential moved to another provider is
+// probed again because its record names the provider, so only a removal, which forgets every
 // generation, drops the record. The rotation needs no cleanup: it resumes after the ID picked
 // last whether or not that credential remains.
 func (s *SoonestResetSelector) ForgetAuthUpTo(authID string, _ uint64, maxGen uint64) {
@@ -85,6 +105,11 @@ func (s *SoonestResetSelector) ForgetAuthUpTo(authID string, _ uint64, maxGen ui
 	delete(s.probes, authID)
 	delete(s.probedAccounts, authID)
 	s.mu.Unlock()
+}
+
+// ForgetAuth forgets the probe record of a removed credential.
+func (s *SoonestResetSelector) ForgetAuth(authID string) {
+	s.ForgetAuthUpTo(authID, math.MaxUint64, math.MaxUint64)
 }
 
 func (s *SoonestResetSelector) pick(key string, auths []*Auth, now time.Time) *Auth {
@@ -100,13 +125,11 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 	// Snapshots are read before taking the lock; only the probe record and the rotation
 	// are shared state.
 	windows := make([]quotaWindows, len(auths))
-	accounts := make([]claudeAccountIdentity, len(auths))
+	accounts := make([]probedAccount, len(auths))
 	for i, candidate := range auths {
 		if candidate != nil {
 			windows[i] = soonestResetWindows(candidate, now)
-			if isClaudeProvider(candidate.Provider) {
-				accounts[i] = claudeAccountIdentityOf(candidate)
-			}
+			accounts[i] = probedAccountOf(candidate)
 		}
 	}
 
@@ -120,7 +143,7 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 			continue
 		}
 		record, hasRecord := s.probes[candidate.ID]
-		otherAccount := hasRecord && s.probedAccounts[candidate.ID].conflicts(accounts[i])
+		otherAccount := hasRecord && s.probedForAnotherAccountLocked(candidate.ID, accounts[i])
 		if hasRecord && !otherAccount {
 			s.completeProbedAccountLocked(candidate.ID, accounts[i])
 		}
@@ -151,17 +174,25 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 	return auths[picked]
 }
 
+// probedForAnotherAccountLocked reports whether the probe of authID was spent on another
+// provider or account than account. A record without an account says nothing. Must be called
+// with s.mu held.
+func (s *SoonestResetSelector) probedForAnotherAccountLocked(authID string, account probedAccount) bool {
+	known, ok := s.probedAccounts[authID]
+	return ok && known.replacedBy(account)
+}
+
 // completeProbedAccountLocked adds to the account a probe was spent on the fields it now has,
 // such as an account UUID learned after the probe, so that a later replacement that keeps the
 // email is still recognized. Must be called with s.mu held.
-func (s *SoonestResetSelector) completeProbedAccountLocked(authID string, account claudeAccountIdentity) {
+func (s *SoonestResetSelector) completeProbedAccountLocked(authID string, account probedAccount) {
 	known := s.probedAccounts[authID]
-	completed := known.completedWith(account)
+	completed := probedAccount{provider: account.provider, claude: known.claude.completedWith(account.claude)}
 	if completed == known {
 		return
 	}
 	if s.probedAccounts == nil {
-		s.probedAccounts = make(map[string]claudeAccountIdentity)
+		s.probedAccounts = make(map[string]probedAccount)
 	}
 	s.probedAccounts[authID] = completed
 }
@@ -169,9 +200,9 @@ func (s *SoonestResetSelector) completeProbedAccountLocked(authID string, accoun
 // reserveProbeLocked spends a credential's probe for account. The next pick ranks it by what
 // the answer reports, if anything. A new credential is not recorded once the record is full.
 // Must be called with s.mu held.
-func (s *SoonestResetSelector) reserveProbeLocked(authID string, rolledOver *quotaRollover, account claudeAccountIdentity) {
+func (s *SoonestResetSelector) reserveProbeLocked(authID string, rolledOver *quotaRollover, account probedAccount) {
 	markers, ok := s.probes[authID]
-	if ok && s.probedAccounts[authID].conflicts(account) {
+	if ok && s.probedForAnotherAccountLocked(authID, account) {
 		markers = make(map[quotaWindowID]time.Time)
 		s.probes[authID] = markers
 	}
@@ -188,12 +219,10 @@ func (s *SoonestResetSelector) reserveProbeLocked(authID string, rolledOver *quo
 	if rolledOver != nil {
 		markers[rolledOver.window] = rolledOver.at
 	}
-	if account != (claudeAccountIdentity{}) {
-		if s.probedAccounts == nil {
-			s.probedAccounts = make(map[string]claudeAccountIdentity)
-		}
-		s.probedAccounts[authID] = account
+	if s.probedAccounts == nil {
+		s.probedAccounts = make(map[string]probedAccount)
 	}
+	s.probedAccounts[authID] = account
 }
 
 // soonestResetProbed reports whether a credential was already probed for what it reports

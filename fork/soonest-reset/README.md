@@ -32,12 +32,15 @@ cut on v8.1.0 and replayed onto v8.1.20.
 15. `docs(fork): document the v8.1.20 review fixes and remaining limits`.
 16. `chore(fork): gate the used-up top tier in the contract and identify checks`.
 17. `fix(routing): attribute Claude answers to the attempt's account and harden the gate`.
+18. `fix(routing): treat another account's Claude answer as stale and tighten the gate`.
 
-Commits 2, 4, 5, 7 and 9 to 13 are fork fixes on top of the import. Commits 4,
-5 and 7 fix routing blockers that reviews of real Claude traffic found. Commit 7
-replaces the selector cache that commit 5 added. Commits 9 to 13 fix defects
-that two independent reviews of the v8.1.20 replay reproduced. Commit 4 needed
-a conflict resolution on v8.1.20, which its message records.
+Commits 2, 4, 5, 7, 9 to 13, 17 and 18 are fork fixes on top of the import.
+Commits 4, 5 and 7 fix routing blockers that reviews of real Claude traffic
+found. Commit 7 replaces the selector cache that commit 5 added. Commits 9 to 13
+fix defects that two independent reviews of the v8.1.20 replay reproduced, and
+commits 17 and 18 fix defects that two narrower reviews of the later changes
+found. Commit 4 needed a conflict resolution on v8.1.20, which its message
+records.
 
 PR #7206 was closed without being merged; its head is unchanged. A newer head is
 a candidate for review, not an automatic source. Re-pin it only after reviewing
@@ -76,7 +79,8 @@ the new diff, and keep the import commit equal to the PR diff.
   and leaves soonest-reset untouched.
 - Session affinity forwards a credential's removal (`InvalidateAuth`) to a
   custom fallback selector that implements it, as PR #7206 does. soonest-reset
-  does not implement it; it drops probe records in `ForgetAuthUpTo`.
+  does not implement it; it drops probe records in `ForgetAuthUpTo`, and its
+  exported `ForgetAuth` does the same for callers of earlier versions.
 - The signals are the passive quota headers the proxy already stores from each
   upstream response. Nothing is polled, no token is fetched or refreshed for
   this, and no auth file or priority is written.
@@ -110,13 +114,19 @@ headers that come back. Bounds:
 - Every Claude snapshot and probe records the account it came from (account
   UUID or email). When the credential belongs to another account, its stored
   headers and retained reset are ignored and it gets one probe like a new
-  credential. An answer counts for the account its attempt was made for, so the
-  headers of a stream or request that was in flight while the credential
-  changed account are not recorded for the new account. A credential-wide
-  failure keeps the account of the headers it keeps. When a credential later
-  reports an account detail its probe record lacks, such as the account UUID,
-  the record learns it, so a replacement that keeps the email is still
-  recognized.
+  credential. An answer counts for the account its attempt was made for. An
+  answer for the account the credential belonged to before an account change is
+  treated like one for a superseded credential version: the Manager records
+  nothing from it, neither headers, cooldown nor verification. A retry after a
+  401 refresh counts for the account of the refreshed credential, and an
+  operator verification that the previous account answered fails with
+  `credential_superseded`. A credential-wide failure keeps the account of the
+  headers it keeps.
+- When an update adds an account detail to a credential, such as the account
+  UUID, and nothing in it contradicts the account a snapshot came from, the
+  snapshot and the retained reset learn it at once. The probe record learns it
+  at the credential's next fresh selection. A later replacement that keeps the
+  email is then still recognized.
 - When a known weekly reset passes, the credential is probed once more for that
   rollover. Rollovers less than half a window apart (3.5 days for Claude) count
   as one.
@@ -125,7 +135,8 @@ headers that come back. Bounds:
 - The probe record holds at most 4096 credentials and evicts nothing. Past the
   cap, new credentials are not probed and rank as unknown. Removing a
   credential, also through a config reload, drops its record, so it is probed
-  again when it returns. Disabling it or changing its weight does not. A hot
+  again when it returns. Disabling it or changing its weight does not. A
+  credential ID that moves to another provider is probed again. A hot
   reload that builds a new selector, such as a change of the session-affinity
   settings, starts with an empty record.
 - Cooldowns apply before ranking, so a probe never goes to a cooling credential.
@@ -159,9 +170,19 @@ In each case the harness stops the proxy and writes the report, with a
 `harness_error` field and the checks that ran before the error. Exit 1 therefore
 always means a check was evaluated and failed. A request counts as served by one
 account only when it made exactly one upstream attempt, so an extra attempt
-fails the steady state checks. An attempt the fake upstream rejects for an
-unknown credential counts too, recorded as `unrecognized-credential` without the
-credential value. Failover checks compare the exact attempts.
+fails the steady state checks. Every upstream call made during the request
+counts, of either kind. A call of the other kind, such as a token count during a
+message request, is listed as `count:<account>` or `message:<account>` and
+fails the check. An attempt the fake upstream rejects for an unknown credential
+counts too, recorded as `unrecognized-credential` without the credential value.
+Failover checks compare the exact attempts.
+
+An answer counts as complete only when it parses. A message must be a JSON
+`message` with a stop reason. In a stream every event must parse, none may be an
+`error`, a `message_delta` must give a stop reason, and the last event must be
+`message_stop`. A token count must return an integer `input_tokens`. A cooldown
+reading from v8 management must be a list; a listing without one, such as
+`null` in Home mode, is a harness error and never counts as no cooldown.
 
 Each check in the report has a stable `id`, the run name and a short name, such
 as `plain.earliest-weekly-reset`. Its `check` text is the name earlier reports
@@ -234,21 +255,22 @@ Expected stock failures, each with `stock_expected: fail`:
 | `sticky-sparse-429.fresh-sessions-follow-resets` | soonest-reset is routed like round-robin |
 | `used-up-tier.lower-tier-takes-request` | the selector gets only the top tier, so the one allowed attempt goes to a used-up account and returns its 429 |
 
-Results with the 21 checks of commit 16:
+Results with the 21 checks, as the contract of commit 18 evaluates them:
 
 | Build | Passed | Failed |
 |---|---|---|
 | Stock v8.1.20 | 10 of 21 | the 11 expected stock failures; the used-up tier gave attempts `[a]`, `[b]` and two 429s |
 | Patch at commit 8 (`1683ba4b4`) | 20 of 21 | `used-up-tier.lower-tier-takes-request`, with attempts `[b]`, `[c]` and two 429s |
-| Patch at commit 15 (`caa5af036`) | 21 of 21 | none; attempts `[z]`, `[z]` |
+| Patch at commit 17 (`f59709988`) | 21 of 21 | none; attempts `[z]`, `[z]` |
+| Patch at commit 18 | 21 of 21 | none; attempts `[z]`, `[z]` |
 
 Before commit 16 the contract had 19 checks. Stock v8.1.0 and v8.1.20 passed 9
 of them, because they treat `soonest-reset` as round-robin. On v8.1.0, without
 commit 7 the patch passed 17 (the two sticky checks failed), and without commits
 4, 5 and 7 it passed 13 of the first 15. Weekly rollover and the probe bounds
 need a controllable clock, so unit tests cover them. The contract covers commit
-12 through the used-up tier run. Commits 9, 10, 11 and 13 are covered by their
-Go regression tests in `sdk/cliproxy/auth`, not by the contract.
+12 through the used-up tier run. Commits 9, 10, 11, 13, 17 and 18 are covered by
+their Go regression tests in `sdk/cliproxy/auth`, not by the contract.
 
 ## Weekly replay
 
@@ -321,8 +343,13 @@ like. Until then, keep replaying.
   recording the answer, so after a restart they can spend a Codex credential's
   probe. Claude is not affected.
 - The contract covers the behavior of commits 1 to 8 and 12. A stock release
-  that passes it could still lack the fixes of commits 9, 10, 11 and 13, so
-  check those before retiring the patch.
+  that passes it could still lack the fixes of commits 9, 10, 11, 13, 17 and 18,
+  so check those before retiring the patch.
+- The account an attempt was made for is recorded for messages, streams, the
+  retry after a 401 refresh and operator verification. Token counts do not
+  record it, so a token count answered across an account change still updates
+  the new account's cooldown and counters, as in stock releases. Token counts
+  record no quota headers, so the ranking is not affected.
 - The harness cannot stop the proxy when it is itself killed with SIGKILL.
 - `replay.sh` matches the upstream remote by the end of its URL and checks the
   release on GitHub by tag name. It does not compare the tag's commit with

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"runtime"
 	"slices"
@@ -48,6 +49,27 @@ type soonestResetFixture struct {
 	// afterAnswer, when set for an account, runs once after its next answer and before the
 	// Manager records that answer.
 	afterAnswer map[string]func()
+	// rejectedToken is an access token the upstream answers with 401.
+	rejectedToken string
+	// onRefresh, when set, changes the credential a refresh returns.
+	onRefresh func(*Auth)
+}
+
+// soonestResetFixtureExecutor is the fixture's executor; its Refresh applies the fixture's
+// onRefresh.
+type soonestResetFixtureExecutor struct {
+	*mockCustomErrorExecutor
+	f *soonestResetFixture
+}
+
+func (e *soonestResetFixtureExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	e.f.mu.Lock()
+	onRefresh := e.f.onRefresh
+	e.f.mu.Unlock()
+	if onRefresh != nil {
+		onRefresh(auth)
+	}
+	return auth, nil
 }
 
 func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *soonestResetFixture {
@@ -77,6 +99,9 @@ func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *so
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		account := strings.TrimPrefix(auth.ID, f.prefix)
+		if f.rejectedToken != "" && authAccessToken(auth) == f.rejectedToken {
+			return "", &Error{HTTPStatus: http.StatusUnauthorized, Message: "Your authentication token has been invalidated. Please try signing in again."}
+		}
 		if f.sparse[account] {
 			internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"3600"}})
 			return "", soonestResetSparseLimitError{retryAfter: time.Hour}
@@ -87,16 +112,17 @@ func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *so
 		internallogging.SetResponseHeaders(ctx, soonestResetWeeklyHeaders(f.weekly[account]))
 		return account, nil
 	}
-	f.manager.RegisterExecutor(&mockCustomErrorExecutor{
+	f.manager.RegisterExecutor(&soonestResetFixtureExecutor{f: f, mockCustomErrorExecutor: &mockCustomErrorExecutor{
 		identifier: "claude",
 		executeFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			attempted := strings.TrimPrefix(auth.ID, f.prefix)
 			f.mu.Lock()
-			f.attempts = append(f.attempts, strings.TrimPrefix(auth.ID, f.prefix))
+			f.attempts = append(f.attempts, attempted)
 			f.mu.Unlock()
 			account, err := answer(ctx, auth)
 			f.mu.Lock()
-			after := f.afterAnswer[account]
-			delete(f.afterAnswer, account)
+			after := f.afterAnswer[attempted]
+			delete(f.afterAnswer, attempted)
 			f.mu.Unlock()
 			if after != nil {
 				after()
@@ -107,7 +133,7 @@ func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *so
 			_, err := answer(ctx, auth)
 			return cliproxyexecutor.Response{Payload: []byte(`{"input_tokens":1}`)}, err
 		},
-	})
+	}})
 	for _, account := range []string{"a", "b", "c"} {
 		id := f.prefix + account
 		registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: f.model}})
@@ -731,5 +757,118 @@ func TestManagerSoonestResetAnswerOfPreviousAccountDoesNotRankNewAccount(t *test
 	}
 	if got := f.served(t, 3); !slices.Equal(got, []string{"b", "c", "c"}) {
 		t.Fatalf("after the answer of b's first account served %v, want [b c c]: one probe of the new account, then c (48h)", got)
+	}
+}
+
+func TestManagerSoonestResetRetryAfterRefreshRanksByNewAccount(t *testing.T) {
+	f := newSoonestResetFixture(t, "refresh-account", false)
+	f.updateAuth(t, "b", func(auth *Auth) {
+		auth.Metadata["access_token"] = "b-first-token"
+		auth.Metadata["refresh_token"] = "b-refresh-token"
+	})
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	// b's token is rejected, and the refresh hands the credential to another account, whose
+	// weekly window resets in 60h. The retry with the new token succeeds.
+	f.mu.Lock()
+	f.rejectedToken = "b-first-token"
+	f.weekly["b"] = time.Now().Add(60 * time.Hour)
+	f.onRefresh = func(auth *Auth) {
+		auth.Metadata["access_token"] = "b-second-token"
+		auth.Metadata["email"] = "another-b@example.invalid"
+	}
+	f.mu.Unlock()
+	if got := f.execute(t); !slices.Equal(got, []string{"b", "b"}) {
+		t.Fatalf("401 then refresh made upstream attempts %v, want [b b]", got)
+	}
+	if got := f.served(t, 2); !slices.Equal(got, []string{"c", "c"}) {
+		t.Fatalf("after the retry served %v, want [c c]: the retry's 60h reset ranks the new account after c (48h)", got)
+	}
+}
+
+func TestManagerSoonestResetRateLimitOfPreviousAccountDoesNotCoolNewAccount(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	f := newSoonestResetFixture(t, "limit-account", false)
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	// b's first account answers with a 429, and the credential changes account before the
+	// Manager records that answer. The new account is not limited.
+	f.set("b", true, 0)
+	f.mu.Lock()
+	f.afterAnswer["b"] = func() {
+		f.switchAccount(t, "b")
+		f.set("b", false, 0)
+	}
+	f.mu.Unlock()
+	if got := f.execute(t); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("429 of b's first account made upstream attempts %v, want [b c]", got)
+	}
+	if observed, _ := f.manager.GetByID(f.prefix + "b"); observed == nil || !IsAuthAvailableForModel(observed, f.model, time.Now()) {
+		t.Fatalf("b after its first account's 429 = %#v, want its new account available", observed)
+	}
+}
+
+func TestVerifyInferenceAnsweredForPreviousClaudeAccountIsNotApplied(t *testing.T) {
+	ctx := context.Background()
+	id := "verify-claude-account-change"
+	model := "claude-verify-account-change"
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	manager.RegisterExecutor(&continuityTestExecutor{
+		provider: "claude",
+		streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			// The first account answers, and the credential changes account before the
+			// Manager records the answer.
+			internallogging.SetResponseHeaders(ctx, soonestResetWeeklyHeaders(time.Now().Add(24*time.Hour)))
+			relogged, _ := manager.GetByID(id)
+			relogged.Metadata["email"] = "second@example.invalid"
+			if _, errUpdate := manager.Update(ctx, relogged); errUpdate != nil {
+				t.Errorf("Update() error = %v", errUpdate)
+			}
+			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n")}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+	auth := &Auth{ID: id, Provider: "claude", Status: StatusActive, Metadata: map[string]any{"email": "first@example.invalid"}}
+	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+
+	verified, errVerify := manager.VerifyInference(ctx, id, model)
+	var verifyErr *Error
+	if !errors.As(errVerify, &verifyErr) || verifyErr.Code != "credential_superseded" {
+		t.Fatalf("VerifyInference() error = %v, want credential_superseded", errVerify)
+	}
+	if verified == nil || verified.InferenceVerified || verified.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Reset"] != "" {
+		t.Fatalf("credential after the verification = %#v, want the second account neither verified nor carrying the first account's headers", verified)
+	}
+}
+
+func TestManagerSoonestResetSnapshotKeepsUUIDLearnedWithoutNewHeaders(t *testing.T) {
+	f := newSoonestResetFixture(t, "identity-uuid-quiet", false)
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+	// b's snapshot was taken knowing only its email. Its account UUID becomes known, and it
+	// serves again without quota headers.
+	f.mu.Lock()
+	f.quiet["b"] = true
+	f.mu.Unlock()
+	f.updateAuth(t, "b", func(auth *Auth) { auth.Metadata["account_uuid"] = "b-first-account" })
+	if got := f.servedIn(t, ""); got != "b" {
+		t.Fatalf("after b gained its account UUID served %q, want b", got)
+	}
+
+	// Another account with the same email and a new UUID takes over.
+	f.updateAuth(t, "b", func(auth *Auth) { auth.Metadata["account_uuid"] = "b-second-account" })
+	if got := f.served(t, 2); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("after b was replaced served %v, want [b c]: one probe of the new account, then c (48h), not b by the first account's 24h reset", got)
 	}
 }

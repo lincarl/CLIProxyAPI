@@ -2240,7 +2240,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		if isStaleExecutionResult(result, auth) || claudeAnswerFromAnotherAccount(ctx, result.Provider, auth) {
 			staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < auth.RegistrationEpoch
 			if !staleEpoch && rejectsToken && result.AccessToken != "" {
 				if recordRejectedTokenOnAuth(auth, result.AccessToken) {
@@ -3051,7 +3051,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
-		if !result.SkipQuotaObservation && !claudeAnswerFromAnotherAccount(ctx, result.Provider, auth) {
+		if !result.SkipQuotaObservation {
 			observedAt := claudeQuotaHeadersObservedAt(ctx, result.Provider, now)
 			if auth.Quota.observeAnswerHeaders(result.Provider, responseHeaders, observedAt) {
 				auth.Quota.recordClaudeObservation(result.Provider, claudeAccountIdentityOf(auth))

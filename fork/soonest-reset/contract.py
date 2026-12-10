@@ -484,12 +484,18 @@ class Proxy:
         raise HarnessError(f"proxy did not list Claude models within {timeout}s; see {self.log_path}")
 
     def cooldowns(self, account):
+        """Returns the account's active cooldowns. Raises HarnessError when the listing gives no
+        cooldown list for it, such as a missing or null field, so that a reading the proxy did
+        not give never passes as no cooldown."""
         status, body = http_call("GET", self.base + "/v8/management/credentials", headers={"Authorization": f"Bearer {MANAGEMENT_KEY}"})
         if status != 200:
             raise HarnessError(f"v8 management credentials returned {status}: {body[:300]!r}")
         for entry in json.loads(body).get("files", []):
             if entry.get("name") == f"claude-synthetic-{account}.json":
-                return entry.get("cooldowns") or []
+                cooling = entry.get("cooldowns")
+                if not isinstance(cooling, list):
+                    raise HarnessError(f"credential claude-synthetic-{account}.json is listed without a cooldown list: {cooling!r}")
+                return cooling
         raise HarnessError(f"credential claude-synthetic-{account}.json is not listed")
 
     def wait_until_cooled_down(self, account, timeout=60):
@@ -525,17 +531,15 @@ class Contract:
                 "messages": [{"role": "user", "content": f"contract request {uuid.uuid4().hex}"}]}
         mark = self.upstream.mark()
         status, payload = http_call("POST", self.proxy.base + "/v1/messages", body=body, headers=headers)
-        calls = [call for call in self.upstream.since(mark) if call["kind"] == "message"]
-        complete = status == 200 and ((b"message_stop" in payload) if stream else (b'"type":"message"' in payload.replace(b" ", b"")))
-        return {"status": status, "complete": complete, "stream": stream, "accounts": [call["account"] for call in calls]}
+        complete = status == 200 and (complete_stream(payload) if stream else complete_message(payload))
+        return {"status": status, "complete": complete, "stream": stream, "accounts": attempts(self.upstream.since(mark), "message")}
 
     def count(self):
         headers = {"Authorization": f"Bearer {CLIENT_KEY}", "anthropic-version": "2023-06-01"}
         body = {"model": self.model, "messages": [{"role": "user", "content": f"contract count {uuid.uuid4().hex}"}]}
         mark = self.upstream.mark()
         status, payload = http_call("POST", self.proxy.base + "/v1/messages/count_tokens", body=body, headers=headers)
-        calls = [call for call in self.upstream.since(mark) if call["kind"] == "count"]
-        return {"status": status, "complete": status == 200 and b"input_tokens" in payload, "accounts": [call["account"] for call in calls]}
+        return {"status": status, "complete": status == 200 and complete_count(payload), "accounts": attempts(self.upstream.since(mark), "count")}
 
     def check(self, check_id, name, passed, detail):
         if any(result["id"] == check_id for result in self.results):
@@ -577,6 +581,48 @@ STOCK_FAILURES = {
     "used-up-tier.lower-tier-takes-request": "stock releases hand the selector only the highest priority tier, so the "
                                              "request spends its one allowed attempt on a used-up top-tier account and gets its 429",
 }
+
+
+def attempts(calls, kind):
+    """Returns the account of every upstream call a request made. A call of another kind than
+    the request is given as "kind:account", so a check that compares accounts fails on it."""
+    return [call["account"] if call["kind"] == kind else f"{call['kind']}:{call['account']}" for call in calls]
+
+
+def json_object(payload):
+    try:
+        value = json.loads(payload)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def complete_message(payload):
+    """Reports whether a non-stream answer is one whole message with a stop reason."""
+    message = json_object(payload)
+    return message is not None and message.get("type") == "message" and isinstance(message.get("stop_reason"), str) and message["stop_reason"] != ""
+
+
+def complete_stream(payload):
+    """Reports whether every event of a stream parses, none is an error, a message_delta gives a
+    stop reason, and the last event is message_stop."""
+    events = []
+    for block in payload.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n\n"):
+        data = [line[len("data:"):].strip() for line in block.split("\n") if line.startswith("data:")]
+        if not data:
+            continue
+        event = json_object("\n".join(data))
+        if event is None:
+            return False
+        events.append(event)
+    types = [event.get("type") for event in events]
+    stopped = any(event.get("type") == "message_delta" and isinstance(event.get("delta"), dict) and event["delta"].get("stop_reason") for event in events)
+    return bool(events) and types[-1] == "message_stop" and "error" not in types and stopped
+
+
+def complete_count(payload):
+    answer = json_object(payload)
+    return answer is not None and isinstance(answer.get("input_tokens"), int)
 
 
 def served(responses):
