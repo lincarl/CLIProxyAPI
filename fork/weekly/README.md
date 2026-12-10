@@ -27,10 +27,12 @@ python3 -I fork/weekly/build_candidate.py \
   --output /path/to/new-output
 ```
 
-The output folder must exist, be empty, belong to the user running the builder
-and have mode 0700. Tags must be `vMAJOR.MINOR.PATCH`, commits full lowercase
-SHAs and the patch ref a `refs/heads/` branch. The official and fork
-repository URLs are fixed in the script.
+The output folder must exist, be empty, belong to the user running the builder,
+have mode 0700 and be reached without symlinks. Tags must be
+`vMAJOR.MINOR.PATCH`, commits full lowercase SHAs and the patch ref a
+`refs/heads/` branch. When `--tag` and `--patch-base-tag` name the same tag,
+`--upstream-commit` and `--patch-base-commit` must be the same commit. The
+official and fork repository URLs are fixed in the script.
 
 ## What it does
 
@@ -41,11 +43,19 @@ It stops at the first failure.
    the fetched objects match. The tag must not be older than the patch base.
 2. Checks that the patch series from the base commit to the tip is linear,
    holds 1 to 50 commits and does not start with a commit the new tag already
-   contains.
+   contains. It refuses a `.gitattributes` file anywhere in the base, the tag,
+   any patch commit or the replayed candidate, because Git would apply it when
+   it exports the source and when it replays the patch. Git runs without
+   system, global or user attributes and configuration.
 3. Reads `fork/soonest-reset/contract.py` from the patch tip. Both lanes run
    this same file.
 4. Checks that the upstream `Dockerfile` at the tag still has the content that
    `runtime.Dockerfile` was compared with.
+
+The builder reads the contract, the upstream `Dockerfile` and the packaged
+`config.example.yaml` straight from Git and refuses them when they are not
+regular files, such as a symlink. It reads lane results only as regular files
+of bounded size and never follows a symlink or opens a FIFO in them.
 5. Stock lane. Builds the official tag in a Docker build (`lane.Dockerfile`)
    from a fresh `git archive`: dependencies download first, then gofmt, the
    build and the contract run with no network, then `go test -json ./...`
@@ -79,7 +89,7 @@ arguments exit 2 and write nothing.
 | --- | --- | --- |
 | 0 | `candidate` | Candidate built, tested and packaged. See `receipt.json`. |
 | 10 | `stock-passes` | Stock passes the full contract. The patch is no longer needed and no patched image was built. |
-| 3 | `refused` | An input did not match: a tag or branch points elsewhere, the series is not linear on the base, the contract is missing, or upstream packaging changed. |
+| 3 | `refused` | An input did not match: a tag or branch points elsewhere, the series is not linear on the base, the contract, the Dockerfile or the config example is missing or not a regular file, a tree holds `.gitattributes`, or upstream packaging changed. |
 | 4 | `replay-conflict` | A patch commit does not apply. `details` names the commit, its position and the paths. Resolve by hand and review a new patch branch. |
 | 5 | `stock-failed` | The stock lane failed or its contract result cannot show missing support. Nothing was replayed. |
 | 6 | `patched-failed` | The patched lane failed gofmt, the build, the tests or the contract. Nothing was packaged. |
@@ -180,7 +190,7 @@ official release, with its exact message.
 - `go test ./...` needs a network interface other than loopback for the
   upstream WebRTC tests, so it runs on the build network. Module downloads
   stay disabled with `GOPROXY=off`.
-- An upstream flake outside the list below gives `stock-failed` or
+- An upstream flake outside the list above gives `stock-failed` or
   `patched-failed`. One seen once, but not reproduced in 50 repeats, is
   `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`, which
   asserts a 20 ms wall-clock limit. Rerun the builder with a new output folder.

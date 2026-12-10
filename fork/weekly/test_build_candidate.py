@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,9 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
                       "digest": "sha256:" + hashlib.sha256(args[-1].encode()).hexdigest(), "size": 1}))
 elif args[:2] == ["buildx", "build"] and "--load" not in args:
     lane = scenario.get(os.path.basename(args[-1]), {})
+    for required in ("main.go", "config.example.yaml"):
+        if not os.path.isfile(os.path.join(args[-1], "src", required)):
+            sys.exit("lane context lacks src/" + required)
     dest = [o for o in opt("--output") if o.startswith("type=local,dest=")][0].split("=", 2)[2]
     os.makedirs(dest)
     if opt("--target") == ["retest-result"]:
@@ -57,10 +61,15 @@ elif args[:2] == ["buildx", "build"] and "--load" not in args:
     write(os.path.join(dest, "build.log"), "")
     write(os.path.join(dest, "CLIProxyAPI"), ELF + (build_arg("COMMIT") + build_arg("BUILD_DATE")).encode())
     write(os.path.join(dest, "go-test.exit"), "%d\n" % lane.get("go_test", 0))
-    write(os.path.join(dest, "go-test.log"), lane.get("go_test_log", ""))
+    if lane.get("go_test_log_link"):
+        os.symlink(lane["go_test_log_link"], os.path.join(dest, "go-test.log"))
+    else:
+        write(os.path.join(dest, "go-test.log"), lane.get("go_test_log", ""))
     write(os.path.join(dest, "contract.exit"), "%d\n" % lane.get("contract_exit", 0))
     write(os.path.join(dest, "contract.log"), "")
-    if lane.get("report") is not None:
+    if lane.get("report_fifo"):
+        os.mkfifo(os.path.join(dest, "contract.json"))
+    elif lane.get("report") is not None:
         write(os.path.join(dest, "contract.json"), json.dumps(lane["report"]))
 elif args[:2] == ["buildx", "build"]:
     ctx = args[-1]
@@ -139,8 +148,26 @@ def go_test_log(*failures, extra=(), parent_output=""):
     return "".join(json.dumps(event) + "\n" for event in events + list(extra))
 
 
+class Hang(BaseException):
+    pass
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    def expire(signum, frame):
+        raise Hang(f"still running after {seconds}s")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root, host_secret):
         os.makedirs(root)
         self.env = {"PATH": os.environ["PATH"], "HOME": root, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -158,6 +185,19 @@ class Fixture:
         self.tag("v1.1.0", annotated=True)
         self.commit("upstream conflicting", {"main.go": "package main\n\nfunc main() {\n\tprintln(\"upstream\")\n}\n"})
         self.tag("v1.2.0")
+        self.commit("upstream attributes", {"docs/.gitattributes": "*.go export-ignore\n"})
+        self.tag("v1.3.0")
+
+        self.branch("union", "v1.0.0")
+        self.commit("add contract and attributes", {"fork/soonest-reset/contract.py": CONTRACT, ".gitattributes": "* merge=union\n"})
+        self.sha["union"] = self.commit("patch main", {"main.go": "package main\n\nfunc main() {\n\tprintln(\"patched\")\n}\n"})
+
+        self.branch("linked-contract", "v1.0.0")
+        self.sha["linked-contract"] = self.commit("link contract", {"fork/soonest-reset/contract.py": ("link", "../../main.go")})
+
+        self.branch("linked-config", "v1.0.0")
+        self.sha["linked-config"] = self.commit("add contract and link config", {
+            "fork/soonest-reset/contract.py": CONTRACT, "config.example.yaml": ("link", host_secret)})
 
         self.branch("soonest-reset", "v1.0.0")
         self.sha["p1"] = self.commit("add contract", {"fork/soonest-reset/contract.py": CONTRACT})
@@ -190,8 +230,13 @@ class Fixture:
         for path, content in files.items():
             full = os.path.join(self.work, path)
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "wb") as handle:
-                handle.write(content if isinstance(content, bytes) else content.encode())
+            if os.path.lexists(full):
+                os.remove(full)
+            if isinstance(content, tuple):
+                os.symlink(content[1], full)
+            else:
+                with open(full, "wb") as handle:
+                    handle.write(content if isinstance(content, bytes) else content.encode())
             self.git("add", path)
         self.git("commit", "-q", "-m", message)
         return self.rev("HEAD")
@@ -208,7 +253,10 @@ class BuilderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.fx = Fixture(os.path.join(cls.tmp.name, "fixture"))
+        cls.host_secret = os.path.join(cls.tmp.name, "host-secret.txt")
+        with open(cls.host_secret, "w") as handle:
+            handle.write("host-secret-value\n")
+        cls.fx = Fixture(os.path.join(cls.tmp.name, "fixture"), cls.host_secret)
         cls.bin = os.path.join(cls.tmp.name, "bin")
         os.makedirs(cls.bin)
         with open(os.path.join(cls.bin, "docker"), "w") as handle:
@@ -270,6 +318,9 @@ class BuilderTest(unittest.TestCase):
             "short SHA": {"upstream_commit": fx.sha["v1.1.0"][:12]},
             "tag ref as patch ref": {"patch_ref": "refs/tags/v1.0.0"},
             "ref git refuses": {"patch_ref": "refs/heads/a..b"},
+            "one tag pinned to two commits": {"upstream_commit": fx.sha["v1.0.0"], "patch_base_tag": "v1.1.0",
+                                              "patch_base_commit": fx.sha["v1.1.0"], "patch_ref": "refs/heads/on-v1.1.0",
+                                              "patch_tip": fx.sha["on-v1.1.0"]},
         }
         for name, override in cases.items():
             with self.subTest(name):
@@ -284,8 +335,12 @@ class BuilderTest(unittest.TestCase):
         open(os.path.join(nonempty, "left-over"), "w").close()
         link = os.path.join(self.tmp.name, "out-link")
         os.symlink(self.output(), link)
+        linked_parent = os.path.join(self.tmp.name, "parent-link")
+        os.symlink(self.tmp.name, linked_parent)
+        under_link = os.path.join(linked_parent, os.path.basename(self.output()))
         for name, out in {"missing": os.path.join(self.tmp.name, "missing"), "not empty": nonempty,
-                          "group readable": self.output(0o750), "symlink": link}.items():
+                          "group readable": self.output(0o750), "owner cannot write": self.output(0o500),
+                          "symlink": link, "symlinked parent": under_link}.items():
             with self.subTest(name):
                 before = sorted(os.listdir(out)) if os.path.isdir(out) else None
                 code, _, docker, err = self.build(out)
@@ -322,6 +377,50 @@ class BuilderTest(unittest.TestCase):
         self.assert_status(code, result, "refused")
         self.assertIn("Dockerfile", result["reason"])
         self.assertEqual(docker, [])
+
+    def test_refuses_git_attributes_that_change_the_source_or_the_replay(self):
+        fx = self.fx
+        cases = {
+            "merge driver in the patch series": {"tag": "v1.2.0", "upstream_commit": fx.sha["v1.2.0"],
+                                                 "patch_ref": "refs/heads/union", "patch_tip": fx.sha["union"]},
+            "export rule in the release": {"tag": "v1.3.0", "upstream_commit": fx.sha["v1.3.0"]},
+        }
+        for name, override in cases.items():
+            with self.subTest(name):
+                code, result, docker, _ = self.build(self.output(), **override)
+                self.assert_status(code, result, "refused")
+                self.assertIn(".gitattributes", result["reason"])
+                self.assertEqual(self.lane_builds(docker), [])
+
+    def test_reads_contract_and_config_only_from_regular_git_files(self):
+        fx = self.fx
+        cases = {
+            "contract is a symlink": ({"patch_ref": "refs/heads/linked-contract", "patch_tip": fx.sha["linked-contract"]}, []),
+            "config example is a symlink to a host file": (
+                {"patch_ref": "refs/heads/linked-config", "patch_tip": fx.sha["linked-config"]}, ["stock"]),
+        }
+        for name, (override, lanes) in cases.items():
+            with self.subTest(name):
+                out = self.output()
+                code, result, docker, _ = self.build(out, **override)
+                self.assert_status(code, result, "refused")
+                self.assertIn("symlink", result["reason"])
+                self.assertEqual(self.lane_builds(docker), lanes)
+                self.assertFalse(os.path.exists(os.path.join(out, "receipt.json")))
+
+    def test_lane_results_are_read_without_following_links_or_blocking(self):
+        cases = {
+            "go test log links to a host file": dict(STOCK, go_test=1, go_test_log_link=self.host_secret),
+            "contract report is a FIFO": dict(STOCK, report_fifo=True),
+        }
+        for name, stock in cases.items():
+            with self.subTest(name):
+                out = self.output()
+                with deadline(60):
+                    code, result, _, _ = self.build(out, {"stock": stock, "patched": PATCHED})
+                self.assert_status(code, result, "error")
+                self.assertIn("not a regular file", result["reason"])
+                self.assertNotIn("host-secret-value", json.dumps(result))
 
     def test_stock_meeting_the_contract_builds_nothing_patched(self):
         out = self.output()
@@ -392,7 +491,8 @@ class BuilderTest(unittest.TestCase):
             handle.write('[core]\n\thooksPath = %s\n[url "file:///nonexistent/"]\n\tinsteadOf = file://\n' % hooks)
 
         out = self.output()
-        code, result, docker, _ = self.build(out, extra_env={"GIT_CONFIG_GLOBAL": hostile, "GIT_DIR": "/nonexistent"})
+        code, result, docker, _ = self.build(out, extra_env={"GIT_CONFIG_GLOBAL": hostile, "GIT_DIR": "/nonexistent",
+                                                             "TAR_OPTIONS": "--exclude=main.go"})
         self.assert_status(code, result, "candidate")
         self.assertFalse(os.path.exists(marker))
         with open(os.path.join(out, "receipt.json")) as handle:
