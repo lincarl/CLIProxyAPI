@@ -89,11 +89,6 @@ It stops at the first failure.
    this same file.
 4. Checks that the upstream `Dockerfile` at the tag still has the content that
    `runtime.Dockerfile` was compared with.
-
-The builder reads the contract, the upstream `Dockerfile` and the packaged
-`config.example.yaml` straight from Git and refuses them when they are not
-regular files, such as a symlink. It reads lane results only as regular files
-of bounded size and never follows a symlink or opens a FIFO in them.
 5. Stock lane. Builds the official tag in a Docker build (`lane.Dockerfile`)
    from a fresh `git archive`. Dependencies download first. Then, with no
    network, gofmt and the build run as an unprivileged user, a root step
@@ -114,10 +109,6 @@ of bounded size and never follows a symlink or opens a FIFO in them.
    clean as stock, build, pass `go test -json ./...` under the same repeat
    rule and pass every contract check, and the contract must run the same
    checks as on stock.
-
-In both lanes the builder stops with `error` unless the exported binary, the
-hashes recorded before the contract ran and the hashes after it all agree, and
-the sealed contract is the one read from the patch tip.
 8. Packages the exact binary that the patched lane tested into
    `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
    `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
@@ -131,6 +122,15 @@ the sealed contract is the one read from the patch tip.
    deletions, must hold the tested binary and config file as regular files.
    It reads the OCI layout that `docker save` writes from Docker 25 on, with
    the classic or the containerd image store, and refuses anything else.
+
+In both lanes the builder stops with `error` unless the exported binary, the
+hashes recorded before the contract ran and the hashes after it all agree, and
+the sealed contract is the one read from the patch tip.
+
+The builder reads the contract, the upstream `Dockerfile` and the packaged
+`config.example.yaml` straight from Git and refuses them when they are not
+regular files, such as a symlink. It reads lane results only as regular files
+of bounded size and never follows a symlink or opens a FIFO in them.
 
 The binary is built with the upstream Dockerfile's flags. `main.Version` is the
 tag, `main.Commit` the full candidate commit and `main.BuildDate` the
@@ -192,10 +192,9 @@ check IDs, names and expected outcomes as on stock.
   (`lanes`) the exit codes and log hashes of each step, the exported, sealed
   and after-contract hashes, the contract report hash, the test network
   check, the known flakes that earned a repeat and the repeat's exit code and
-  log hash. The
-  archive and the receipt get their names only after every check passed, so
-  a failed run leaves neither. A run that fails after loading the image
-  removes its unique tag again.
+  log hash. The archive and the receipt get their names only after every
+  check passed, so a failed run leaves neither. A run that fails after
+  loading the image removes its unique tag again.
 - `cliproxyapi-<tag>-soonest-reset-<commit>.tar.gz` (candidate only), a
   gzipped `docker save` archive. Load it with `docker load -i`.
 - `candidate.bundle` (candidate only), a Git bundle of the candidate branch
@@ -212,8 +211,11 @@ check IDs, names and expected outcomes as on stock.
 
 The image keeps its unique local tag
 `cliproxyapi-soonest-reset-candidate:<tag>-<commit>-<time>-<random>` so that it
-survives image garbage collection. The builder never removes images or prunes
-Docker. Remove old candidates by tag when they are no longer needed.
+survives image garbage collection. The builder never prunes Docker. It
+removes only what it created in the same run, which is the temporary test
+image of each lane, its own test containers and the candidate tag of a run
+that failed after loading the image. Remove old candidates by tag when they
+are no longer needed.
 
 ## Reproducing the candidate commit
 
@@ -221,8 +223,9 @@ Each replayed commit keeps its author. The committer is
 `CLIProxyAPI weekly builder <weekly-builder@example.invalid>` with the
 committer date of the official tag's commit, so the same inputs always give
 the same candidate commit. To check a receipt, cherry-pick the receipt's patch
-commits with `-x` onto the tag with those committer settings and compare the
-commit and tree.
+commits with `-x` onto the tag with those committer settings, with Git hooks,
+commit signing and user configuration turned off, and compare the commit and
+tree.
 
 ## Differences from the official image
 
@@ -231,7 +234,15 @@ commit and tree.
   catalogs embedded at the tag, because a moving branch is not a pinned input.
   The running proxy still updates its model catalog unless `--local-model` is
   set.
-- `runtime.Dockerfile` adds OCI version and revision labels.
+- `main.Commit` is the full candidate commit and `main.BuildDate` its
+  committer date, where the official workflow stamps the short tag commit and
+  the build time. Both show in the startup log and in the management API's
+  `X-CPA-COMMIT` and `X-CPA-BUILD-DATE` headers.
+- The candidate is linux/amd64 only.
+- `runtime.Dockerfile` adds OCI title, version and revision labels.
+- The upstream `Dockerfile` guard does not cover
+  `.github/workflows/docker-image.yml`, so a workflow change alone does not
+  stop the builder.
 
 ## Known upstream flakes
 
@@ -239,8 +250,8 @@ commit and tree.
 intermittently on unchanged official v8.1.20, each with the exact failure line
 it showed. When a lane's `go test` exits 1 and every failed test is one of
 them, the builder runs `go test -json ./...` once more in full in a new
-container from the same test image, after checking the test network again. The lane passes only if that repeat
-passes. The binary and contract result stay those of the first run, and the
+container from the same test image, after checking the test network again.
+The lane passes only if that repeat passes. The binary and contract result stay those of the first run, and the
 first run's log is kept.
 
 An entry applies only in the lanes it lists and only while the files it lists
@@ -248,9 +259,9 @@ still have the Git blobs it was reproduced with. A change to the test or to
 the code it exercises turns the entry off until someone reproduces the flake
 again on the new code.
 
-There is no repeat unless the `go test -json` log is complete and consistent:
-every event is a Go test event, every test that started has exactly one
-result, every package has exactly one result, and a package fails exactly when
+There is no repeat unless the `go test -json` log is complete and consistent.
+Every event must be a Go test event, every test that started and every
+package must have exactly one result, and a package must fail exactly when
 one of its tests fails. A test that crashed, called `os.Exit`, panicked or hit
 the timeout has no result, so any of these blocks the repeat, in any test. The
 failed entry may print only Go status lines (`=== RUN`, `--- FAIL`), its exact
