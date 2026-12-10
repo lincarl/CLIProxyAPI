@@ -1,0 +1,167 @@
+# Weekly soonest-reset candidate builder
+
+`build_candidate.py` turns one official stable CLIProxyAPI release and one
+reviewed soonest-reset patch branch into a tested linux/amd64 image archive
+and a JSON receipt. It never pushes, publishes, deploys or changes a Git
+remote. A separate weekly controller decides which release to build, and an
+independent step verifies the candidate before any release or deployment.
+
+## Requirements
+
+The controller needs Python 3 (the tests ran on 3.12 and 3.14), Git, GNU tar
+and Docker with Buildx.
+The Buildx builder must build `linux/amd64` and support `RUN --network=none`
+(any current BuildKit). The run needs HTTPS access to GitHub, Docker Hub, the
+Debian mirrors and the Go module proxy. The builder uses no Git credentials,
+no user Git configuration and no Git hooks.
+
+## Usage
+
+```sh
+mkdir -m 700 /path/to/new-output
+python3 -I fork/weekly/build_candidate.py \
+  --tag v8.1.21 --upstream-commit <40-hex commit of official v8.1.21> \
+  --patch-base-tag v8.1.20 --patch-base-commit <40-hex commit of official v8.1.20> \
+  --patch-ref refs/heads/<reviewed patch branch on the fork> \
+  --patch-tip <40-hex commit that branch must point to> \
+  --output /path/to/new-output
+```
+
+The output folder must exist, be empty, belong to the user running the builder
+and have mode 0700. Tags must be `vMAJOR.MINOR.PATCH`, commits full lowercase
+SHAs and the patch ref a `refs/heads/` branch. The official and fork
+repository URLs are fixed in the script.
+
+## What it does
+
+It stops at the first failure.
+
+1. Checks that `--tag` and `--patch-base-tag` on the official repository point
+   to the given commits, that the fork branch points to `--patch-tip`, and that
+   the fetched objects match. The tag must not be older than the patch base.
+2. Checks that the patch series from the base commit to the tip is linear,
+   holds 1 to 50 commits and does not start with a commit the new tag already
+   contains.
+3. Reads `fork/soonest-reset/contract.py` from the patch tip. Both lanes run
+   this same file.
+4. Checks that the upstream `Dockerfile` at the tag still has the content that
+   `runtime.Dockerfile` was compared with.
+5. Stock lane. Builds the official tag in a Docker build (`lane.Dockerfile`)
+   from a fresh `git archive`: dependencies download first, then gofmt, the
+   build and the contract run with no network, then `go test ./...` runs
+   last. If stock passes the full contract, the builder stops with
+   `stock-passes`.
+6. Replays the patch commits onto the tag with `git cherry-pick -x`. A
+   conflict stops the run and names the commit and the conflicting paths.
+7. Patched lane. The same build for the replayed commit. It must keep gofmt as
+   clean as stock, build, pass `go test ./...` and pass every contract check,
+   and the contract must run the same checks as on stock.
+8. Packages the exact binary that the patched lane tested into
+   `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
+   `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
+   upstream image), loads it under a new unique local tag, saves it and checks
+   that the saved archive holds that image ID, a linux/amd64 config and the
+   tested binary and config file.
+
+The binary is built with the upstream Dockerfile's flags. `main.Version` is the
+tag, `main.Commit` the full candidate commit and `main.BuildDate` the
+candidate's committer date. Base images are resolved to digests once per run
+and the receipt records them.
+
+## Statuses
+
+`result.json` is always written once the arguments are valid. Invalid
+arguments exit 2 and write nothing.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | `candidate` | Candidate built, tested and packaged. See `receipt.json`. |
+| 10 | `stock-passes` | Stock passes the full contract. The patch is no longer needed and no patched image was built. |
+| 3 | `refused` | An input did not match: a tag or branch points elsewhere, the series is not linear on the base, the contract is missing, or upstream packaging changed. |
+| 4 | `replay-conflict` | A patch commit does not apply. `details` names the commit, its position and the paths. Resolve by hand and review a new patch branch. |
+| 5 | `stock-failed` | The stock lane failed or its contract result cannot show missing support. Nothing was replayed. |
+| 6 | `patched-failed` | The patched lane failed gofmt, the build, the tests or the contract. Nothing was packaged. |
+| 1 | `error` | A tool, network, Docker or archive check failed. `stage` says where. |
+
+### How a stock contract failure is read
+
+The contract exits 1 when any check fails, which on its own does not show why.
+The builder reads the stock result as "the patch is still needed" only when
+the contract exits 1 and its report is well formed, agrees with the exit code,
+contains the known checks, lists no unexpected upstream requests, passes every
+check in `BASELINE_CHECKS` and fails at least one check in `SOONEST_CHECKS`.
+Stock releases route `soonest-reset` like round-robin, which passes the
+baseline checks and fails the ranking checks. Anything else, including a
+contract exit other than 0 or 1 (2 is a harness error), a failing `go test`
+and a failing build, is `stock-failed`. A stock build that passes both ranking
+checks but still fails the contract is also `stock-failed`, for a person to
+review. Both lanes reject a report that lists unexpected upstream requests,
+also when every check passed. Refused outbound connections, such as version
+checks, are expected and allowed.
+
+## Output
+
+- `result.json` with the status, stage, reason and details.
+- `receipt.json` (candidate only) with the tag and upstream commit, the patch
+  branch, tip and ordered commits, the candidate commit, tree and the commit
+  each replayed commit came from, contract hash and results, base image
+  digests, hashes of the builder files, binary hash and version metadata,
+  image ID, config digest and local tag, and the archive name, size and
+  SHA-256.
+- `cliproxyapi-<tag>-soonest-reset-<commit>.tar.gz` (candidate only), a
+  gzipped `docker save` archive. Load it with `docker load -i`.
+- `candidate.bundle` (candidate only), a Git bundle of the candidate branch
+  on top of the official tag, for review.
+- `stock/` and `patched/` with each lane's step logs, exit codes, contract
+  report and binary, and `logs/` with the Git, Docker and build logs.
+
+The image keeps its unique local tag
+`cliproxyapi-soonest-reset-candidate:<tag>-<commit>-<time>-<random>` so that it
+survives image garbage collection. The builder never removes images or prunes
+Docker. Remove old candidates by tag when they are no longer needed.
+
+## Reproducing the candidate commit
+
+Each replayed commit keeps its author. The committer is
+`CLIProxyAPI weekly builder <weekly-builder@example.invalid>` with the
+committer date of the official tag's commit, so the same inputs always give
+the same candidate commit. To check a receipt, cherry-pick the receipt's patch
+commits with `-x` onto the tag with those committer settings and compare the
+commit and tree.
+
+## Differences from the official image
+
+- The official image workflow refreshes the model catalogs from the `main`
+  branch of the models repository before building. The candidate uses the
+  catalogs embedded at the tag, because a moving branch is not a pinned input.
+  The running proxy still updates its model catalog unless `--local-model` is
+  set.
+- `runtime.Dockerfile` adds OCI version and revision labels.
+
+## Known causes of failure
+
+- `go test ./...` needs a network interface other than loopback for the
+  upstream WebRTC tests, so it runs on the build network. Module downloads
+  stay disabled with `GOPROXY=off`.
+- Some upstream tests are flaky. `fork/soonest-reset/README.md` names one,
+  and `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`
+  asserts a 20 ms wall-clock limit that a loaded machine can miss. The builder
+  does not retry, so a flake gives `stock-failed` or `patched-failed`. The
+  lane's `go-test.log` shows the failing test. Rerun the builder with a new
+  output folder.
+- When upstream changes its `Dockerfile`, the builder refuses until
+  `runtime.Dockerfile` is reviewed against it and `UPSTREAM_DOCKERFILE_SHA256`
+  is updated.
+- When a contract update renames a check in `BASELINE_CHECKS` or
+  `SOONEST_CHECKS`, the stock result is `stock-failed` until the lists are
+  updated.
+
+## Tests
+
+```sh
+python3 -I -B fork/weekly/test_build_candidate.py
+```
+
+The tests build small Git repositories, reach them over `file://` by replacing
+the URL constants inside the test process, and replace Docker with a fake
+command. The real Docker path is not covered by them.
