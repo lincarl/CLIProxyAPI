@@ -78,7 +78,7 @@ func probedSoonestResetSelector(auths []*Auth) *SoonestResetSelector {
 	selector.mu.Lock()
 	defer selector.mu.Unlock()
 	for _, auth := range auths {
-		selector.reserveProbeLocked(auth.ID, nil)
+		selector.reserveProbeLocked(auth.ID, nil, claudeAccountIdentity{})
 	}
 	return selector
 }

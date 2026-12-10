@@ -381,6 +381,8 @@ type QuotaState struct {
 	// weeklyReset keeps the last valid Claude weekly reset after a later answer
 	// replaced Signals without one. Like Signals it is observation data held in memory.
 	weeklyReset retainedWeeklyReset
+	// observedIdentity is the account a Claude Signals snapshot came from.
+	observedIdentity claudeAccountIdentity
 }
 
 // Clone returns an independent copy of the quota state.
