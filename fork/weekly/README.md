@@ -48,14 +48,16 @@ It stops at the first failure.
    `runtime.Dockerfile` was compared with.
 5. Stock lane. Builds the official tag in a Docker build (`lane.Dockerfile`)
    from a fresh `git archive`: dependencies download first, then gofmt, the
-   build and the contract run with no network, then `go test ./...` runs
-   last. If stock passes the full contract, the builder stops with
-   `stock-passes`.
+   build and the contract run with no network, then `go test -json ./...`
+   runs last. A test failure gets one full repeat of the suite only under the
+   rule in "Known upstream flakes". If stock passes the full contract, the
+   builder stops with `stock-passes`.
 6. Replays the patch commits onto the tag with `git cherry-pick -x`. A
    conflict stops the run and names the commit and the conflicting paths.
 7. Patched lane. The same build for the replayed commit. It must keep gofmt as
-   clean as stock, build, pass `go test ./...` and pass every contract check,
-   and the contract must run the same checks as on stock.
+   clean as stock, build, pass `go test -json ./...` under the same repeat
+   rule and pass every contract check, and the contract must run the same
+   checks as on stock.
 8. Packages the exact binary that the patched lane tested into
    `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
    `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
@@ -114,6 +116,10 @@ checks, are expected and allowed.
   on top of the official tag, for review.
 - `stock/` and `patched/` with each lane's step logs, exit codes, contract
   report and binary, and `logs/` with the Git, Docker and build logs.
+  `go-test.log` holds the `go test -json` events (about 120 MB for v8.1.20).
+  After a repeat,
+  `stock-retry/` or `patched-retry/` holds the repeat's log and exit code, and
+  the first run's log stays as it was.
 
 The image keeps its unique local tag
 `cliproxyapi-soonest-reset-candidate:<tag>-<commit>-<time>-<random>` so that it
@@ -138,17 +144,46 @@ commit and tree.
   set.
 - `runtime.Dockerfile` adds OCI version and revision labels.
 
+## Known upstream flakes
+
+`KNOWN_FLAKES` in `build_candidate.py` lists upstream tests that failed
+intermittently on unchanged official v8.1.20, each with the failure message it
+showed. When a lane's `go test` exits 1 and every failed test is one of them
+with that message, the builder runs `go test -json ./...` once more in full in
+a fresh container (`retest` in `lane.Dockerfile`). The lane passes only if
+that repeat passes. The binary and contract result stay those of the first
+run.
+
+There is no repeat when any other test fails, when the listed test fails
+with another message, when a parent test reports its own failure, when a
+package fails outside a test, on a build or setup failure, on a panic, fatal
+error, data race or timeout, on output that is not a `go test -json` event, or
+when `go test` exits with anything other than 1. A failing repeat gets no
+further repeat. Tests are never skipped.
+
+| Package | Test | Failure | Repeats on v8.1.20 |
+| --- | --- | --- | --- |
+| `internal/api` | `TestServerWebsocketTunnel_EndToEndAndTenantIsolation` | `unexpected initial server_list: {"type":"server_list","servers":[]}` | 16 of 300 failed |
+| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | `timed out waiting for conductor result` | 12 of 100 failed |
+
+The tunnel test dials two servers and then a client, and expects the
+client's first snapshot to list `srv-a1`. The hub registers a peer only after
+the websocket upgrade has answered (`internal/wstunnel/handler.go`), so the
+client can connect before the server is registered. The AIStudio test waits
+at most 3 seconds for the conductor result
+(`assertMalformedFunctionCallConductorResultUncooled`), which a loaded machine
+can miss. Add a test to the list only after reproducing it on an unchanged
+official release, with its exact message.
+
 ## Known causes of failure
 
 - `go test ./...` needs a network interface other than loopback for the
   upstream WebRTC tests, so it runs on the build network. Module downloads
   stay disabled with `GOPROXY=off`.
-- Some upstream tests are flaky. `fork/soonest-reset/README.md` names one,
-  and `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`
-  asserts a 20 ms wall-clock limit that a loaded machine can miss. The builder
-  does not retry, so a flake gives `stock-failed` or `patched-failed`. The
-  lane's `go-test.log` shows the failing test. Rerun the builder with a new
-  output folder.
+- An upstream flake outside the list below gives `stock-failed` or
+  `patched-failed`. One seen once, but not reproduced in 50 repeats, is
+  `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`, which
+  asserts a 20 ms wall-clock limit. Rerun the builder with a new output folder.
 - When upstream changes its `Dockerfile`, the builder refuses until
   `runtime.Dockerfile` is reviewed against it and `UPSTREAM_DOCKERFILE_SHA256`
   is updated.

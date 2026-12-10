@@ -14,9 +14,11 @@ WORKDIR /app
 COPY --chown=builder:builder src/go.mod src/go.sum ./
 RUN go mod download && go mod verify
 
-FROM deps AS lane
+FROM deps AS source
 COPY --chown=builder:builder src/ ./
 COPY lane.sh contract.py /tools/
+
+FROM source AS lane
 ARG VERSION
 ARG COMMIT
 ARG BUILD_DATE
@@ -28,3 +30,10 @@ RUN GOPROXY=off sh /tools/lane.sh /app /tmp/out /tools/contract.py go-test
 
 FROM scratch AS result
 COPY --from=lane /tmp/out/ /
+
+# The one full repeat of go test ./... that build_candidate.py allows after known upstream flakes.
+FROM source AS retest
+RUN GOPROXY=off sh /tools/lane.sh /app /tmp/out /tools/contract.py go-test
+
+FROM scratch AS retest-result
+COPY --from=retest /tmp/out/ /
