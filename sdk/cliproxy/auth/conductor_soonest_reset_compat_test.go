@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -267,5 +268,92 @@ func TestManagerSoonestResetForgetsWeeklyResetOfAnotherAccount(t *testing.T) {
 	}
 	if got := f.servedIn(t, ""); got != "c" {
 		t.Fatalf("after b changed account served %q, want c: the old account's reset must not rank b", got)
+	}
+}
+
+func TestManagerSoonestResetOlderStreamKeepsNewerQuota(t *testing.T) {
+	ctx := context.Background()
+	prefix := "soonest-reset-stream-order-"
+	model := "claude-soonest-reset-stream-order"
+	manager := NewManager(nil, &SoonestResetSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+
+	now := time.Now()
+	var mu sync.Mutex
+	weekly := map[string]time.Time{"a": now.Add(72 * time.Hour), "b": now.Add(24 * time.Hour), "c": now.Add(48 * time.Hour)}
+	answer := func(ctx context.Context, auth *Auth) string {
+		account := strings.TrimPrefix(auth.ID, prefix)
+		mu.Lock()
+		defer mu.Unlock()
+		internallogging.SetResponseHeaders(ctx, soonestResetWeeklyHeaders(weekly[account]))
+		return account
+	}
+	streamAnswered := make(chan time.Time, 1)
+	finishStream := make(chan struct{})
+	manager.RegisterExecutor(&continuityTestExecutor{
+		provider: "claude",
+		execFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			return cliproxyexecutor.Response{Payload: []byte(answer(ctx, auth))}, nil
+		},
+		streamFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			account := answer(ctx, auth)
+			streamAnswered <- time.Now()
+			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(account)}
+			go func() {
+				<-finishStream
+				close(chunks)
+			}()
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+	for _, account := range []string{"a", "b", "c"} {
+		id := prefix + account
+		registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		if _, errRegister := manager.Register(ctx, &Auth{ID: id, Provider: "claude", Status: StatusActive}); errRegister != nil {
+			t.Fatalf("Register(%s) error = %v", id, errRegister)
+		}
+	}
+	served := func() string {
+		t.Helper()
+		response, errExecute := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Metadata: map[string]any{}})
+		if errExecute != nil {
+			t.Fatalf("Execute() error = %v", errExecute)
+		}
+		return string(response.Payload)
+	}
+	if got := []string{served(), served(), served(), served()}; !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	// A stream to b reads b's 24h reset and stays open.
+	stream, errStream := manager.ExecuteStream(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Metadata: map[string]any{}})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	drained := make(chan struct{})
+	go func() {
+		for range stream.Chunks {
+		}
+		close(drained)
+	}()
+	streamHeadersAt := <-streamAnswered
+	for !time.Now().After(streamHeadersAt) {
+		runtime.Gosched()
+	}
+
+	// While the stream is open, b reports a later reset than c.
+	mu.Lock()
+	weekly["b"] = now.Add(60 * time.Hour)
+	mu.Unlock()
+	if got := []string{served(), served()}; !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("while the stream is open served %v, want [b c]: b reports 60h, so c (48h) resets first", got)
+	}
+
+	close(finishStream)
+	<-drained
+	if got := served(); got != "c" {
+		t.Fatalf("after the older stream ended served %q, want c: the stream's earlier 24h headers replaced b's newer 60h reset", got)
 	}
 }
