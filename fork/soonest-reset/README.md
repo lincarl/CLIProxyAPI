@@ -29,8 +29,8 @@ cut on v8.1.0 and replayed onto v8.1.20.
 12. `fix(routing): let a used-up Claude top tier yield to a usable lower tier`.
 13. `fix(routing): keep the v8 session-affinity release away from soonest-reset probes`.
 14. `chore(fork): require one upstream attempt per steady-state request in the contract`.
-15. `docs(fork): document the v8.1.20 review fixes and remaining limits`. This
-    README.
+15. `docs(fork): document the v8.1.20 review fixes and remaining limits`.
+16. `chore(fork): gate the used-up top tier in the contract and identify checks`.
 
 Commits 2, 4, 5, 7 and 9 to 13 are fork fixes on top of the import. Commits 4,
 5 and 7 fix routing blockers that reviews of real Claude traffic found. Commit 7
@@ -149,6 +149,13 @@ checks that ran before the error. A request counts as served by one account only
 when it made exactly one upstream attempt, so an extra attempt fails the steady
 state checks. Failover checks compare the exact attempts.
 
+Each check in the report has a stable `id`, the run name and a short name, such
+as `plain.earliest-weekly-reset`. Its `check` text is the name earlier reports
+used. `stock_expected` says whether a release without the patch is expected to
+`pass` or `fail` it, and `stock_failure_reason` says why for each expected
+failure. A stock failure of a check whose `stock_expected` is `pass` means a
+broken build or harness, not missing support.
+
 The binary runs with a minimal environment, a `HOME` inside the work folder, no
 `.env`, and `SSL_CERT_FILE` pointing at a throwaway test CA. All outbound traffic
 goes to a local CONNECT proxy, which serves `api.anthropic.com` from the fake and
@@ -157,7 +164,7 @@ refuses every other host. Claude OAuth credentials always connect to
 account or model request is involved. The report lists the refused outbound
 attempts, such as version checks.
 
-The checks, in five runs of the binary:
+The checks, in six runs of the binary:
 
 - Without session affinity, with `soonest-reset` in the config file. Discovery
   reaches each top-tier credential once. New requests, streaming and not, go to
@@ -183,13 +190,47 @@ The checks, in five runs of the binary:
   `Retry-After`, which fails over in the same request. After the cooldown,
   fresh sessions go to c again, and once c reports a later reset they follow
   the real order.
+- With a used-up top tier and one allowed attempt (`request-retry: 0`,
+  `max-retry-credentials: 1`). Discovery answers are successful but report a
+  used-up window, the 5-hour one for a and c and the weekly one for b, so
+  nothing cools down. The check `used-up-tier.top-tier-used-up-not-cooling`
+  confirms that through v8 management. From then on a, b and c answer 429.
+  The check `used-up-tier.lower-tier-takes-request` requires that the next two
+  requests, streaming and not, each make exactly one upstream attempt, to z in
+  the lower tier, and succeed. A tier yields only when every account in it is
+  used up, so passing needs both kinds of used-up window recognized.
 
-Stock v8.1.0 and stock v8.1.20 pass 9 of the 19 checks, because they treat
-`soonest-reset` as round-robin. The patched build passes all 19. On v8.1.0,
-without commit 7 it passed 17 (the two sticky checks failed), and without
-commits 4, 5 and 7 it passed 13 of the first 15. Weekly rollover and the probe
-bounds need a controllable clock, so unit tests cover them. The contract does
-not cover commits 9 to 13; Go tests in `sdk/cliproxy/auth` do.
+Expected stock failures, each with `stock_expected: fail`:
+
+| Check ID | Why a release without the patch fails it |
+|---|---|
+| `plain.earliest-weekly-reset` | soonest-reset is routed like round-robin |
+| `plain.blocked-account-skipped` | soonest-reset is routed like round-robin |
+| `plain.reload-back-to-soonest-reset` | soonest-reset is routed like round-robin |
+| `affinity.earliest-weekly-reset` | soonest-reset is routed like round-robin |
+| `count-tokens.discovery-kept` | soonest-reset is routed like round-robin |
+| `sparse-429.earliest-weekly-reset` | soonest-reset is routed like round-robin |
+| `sparse-429.last-known-reset` | soonest-reset is routed like round-robin |
+| `sticky-sparse-429.sticky-failover` | soonest-reset is routed like round-robin |
+| `sticky-sparse-429.fresh-sessions-prefer-c` | soonest-reset is routed like round-robin |
+| `sticky-sparse-429.fresh-sessions-follow-resets` | soonest-reset is routed like round-robin |
+| `used-up-tier.lower-tier-takes-request` | the selector gets only the top tier, so the one allowed attempt goes to a used-up account and returns its 429 |
+
+Results with the 21 checks of commit 16:
+
+| Build | Passed | Failed |
+|---|---|---|
+| Stock v8.1.20 | 10 of 21 | the 11 expected stock failures; the used-up tier gave attempts `[a]`, `[b]` and two 429s |
+| Patch at commit 8 (`1683ba4b4`) | 20 of 21 | `used-up-tier.lower-tier-takes-request`, with attempts `[b]`, `[c]` and two 429s |
+| Patch at commit 15 (`caa5af036`) | 21 of 21 | none; attempts `[z]`, `[z]` |
+
+Before commit 16 the contract had 19 checks. Stock v8.1.0 and v8.1.20 passed 9
+of them, because they treat `soonest-reset` as round-robin. On v8.1.0, without
+commit 7 the patch passed 17 (the two sticky checks failed), and without commits
+4, 5 and 7 it passed 13 of the first 15. Weekly rollover and the probe bounds
+need a controllable clock, so unit tests cover them. The contract covers commit
+12 through the used-up tier run. Commits 9, 10, 11 and 13 are covered by their
+Go regression tests in `sdk/cliproxy/auth`, not by the contract.
 
 ## Weekly replay
 
@@ -259,9 +300,9 @@ like. Until then, keep replaying.
 - Codex live calls and the Codex alpha search pick a credential without
   recording the answer, so after a restart they can spend a Codex credential's
   probe. Claude is not affected.
-- The contract covers the behavior of commits 1 to 8. A stock release that
-  passes it could still lack the fixes of commits 9 to 13, so check those
-  before retiring the patch.
+- The contract covers the behavior of commits 1 to 8 and 12. A stock release
+  that passes it could still lack the fixes of commits 9, 10, 11 and 13, so
+  check those before retiring the patch.
 - The harness cannot stop the proxy when it is itself killed with SIGKILL.
 - `replay.sh` matches the upstream remote by the end of its URL and checks the
   release on GitHub by tag name. It does not compare the tag's commit with
