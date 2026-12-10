@@ -1,4 +1,6 @@
 import contextlib
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -27,7 +29,8 @@ with open(os.path.join(here, "calls.jsonl"), "a") as log:
                           "config": open(config_path).read() if os.path.exists(config_path) else None}) + "\n")
 scenario = json.load(open(os.path.join(here, "scenario.json")))
 state_path = os.path.join(here, "state.json")
-state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": {}, "runs": {}, "tests": {}}
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": {}, "runs": {}, "tests": {}, "dests": {},
+                                                                          "go_test_runs": []}
 
 
 def save_state():
@@ -139,6 +142,8 @@ elif args[:2] == ["buildx", "build"] and opt("--target") == ["checked"]:
         if not os.path.isfile(os.path.join(args[-1], "src", required)):
             sys.exit("lane context lacks src/" + required)
     dest = [o for o in opt("--output") if o.startswith("type=local,dest=")][0].split("=", 2)[2]
+    state["dests"][os.path.basename(args[-1])] = dest
+    save_state()
     for folder in ("build", "tested", "evidence", "contract"):
         os.makedirs(os.path.join(dest, folder))
     write(os.path.join(dest, "build", "gofmt.exit"), "0\n")
@@ -180,13 +185,18 @@ elif args[:2] == ["network", "inspect"]:
 elif args[0] == "run":
     image = args[args.index("--log-driver") + 2]
     lane = scenario.get(state["tests"][image], {})
-    command = args[args.index(image) + 1:]
-    if command[:3] == ["python3", "-I", "/tools/netcheck.py"]:
-        probe = lane.get("probe", {"isolated": True, "problems": []})
-        print(json.dumps(probe))
-        sys.exit(0 if probe["isolated"] else 1)
+    if args[args.index(image) + 1:] != ["/bin/sh", "/tools/lane.sh", "go-test"]:
+        sys.exit("fake docker: unexpected test container command")
+    probe = lane.get("probe", {"isolated": True, "problems": []})
+    sys.stderr.write(json.dumps(probe) + "\n")
+    if not probe["isolated"] or lane.get("probe_exit"):
+        sys.exit(lane.get("probe_exit", 97))
+    if lane.get("swap_binary_during_tests"):
+        binary = os.path.join(state["dests"][state["tests"][image]], "tested", "CLIProxyAPI")
+        write(binary, open(binary, "rb").read() + b"swapped")
     runs = state["runs"].get(image, 0)
     state["runs"][image] = runs + 1
+    state["go_test_runs"].append(args[args.index("--name") + 1])
     save_state()
     sys.stdout.write(lane.get("go_test_log" if runs == 0 else "retry_go_test_log", ""))
     sys.exit(lane.get("go_test", 0) if runs == 0 else lane["retry_go_test"])
@@ -247,6 +257,7 @@ MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
 TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
 TUNNEL_TEST = "TestServerWebsocketTunnel_EndToEndAndTenantIsolation"
 AISTUDIO_TEST = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure"
+V8_1_20 = "8aaf875c8dddf577d47f57b01206bdffa255ddbb"
 # The blobs of the flaky tests and the code they exercise at official v8.1.20.
 V8_1_20_SOURCES = {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
                    "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420",
@@ -384,6 +395,7 @@ class BuilderTest(unittest.TestCase):
             handle.write("host-secret-value\n")
         cls.fx = Fixture(os.path.join(cls.tmp.name, "fixture"), cls.host_secret)
         cls.bin = os.path.join(cls.tmp.name, "bin")
+        cls.lock_dir = os.path.join(cls.tmp.name, "lock")
         os.makedirs(cls.bin)
         with open(os.path.join(cls.bin, "docker"), "w") as handle:
             handle.write(FAKE_DOCKER)
@@ -419,6 +431,7 @@ class BuilderTest(unittest.TestCase):
         with open(os.path.join(self.bin, "scenario.json"), "w") as handle:
             json.dump(scenario, handle)
         with mock.patch.object(bc, "OFFICIAL_URL", "file://" + self.fx.upstream), \
+                mock.patch.object(bc, "LOCK_DIR", self.lock_dir), \
                 mock.patch.object(bc, "SAFE_PATH", self.bin + os.pathsep + bc.SAFE_PATH), \
                 mock.patch.object(bc, "FORK_URL", "file://" + self.fx.fork), \
                 mock.patch.object(bc, "UPSTREAM_DOCKERFILE_SHA256", dockerfile_sha256), \
@@ -426,6 +439,8 @@ class BuilderTest(unittest.TestCase):
                 mock.patch.dict(os.environ, extra_env or {}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = bc.main(self.argv(output, **override))
+        state_path = os.path.join(self.bin, "state.json")
+        self.state = json.load(open(state_path)) if os.path.exists(state_path) else {"go_test_runs": []}
         self.calls = []
         if os.path.exists(calls):
             with open(calls) as handle:
@@ -438,9 +453,9 @@ class BuilderTest(unittest.TestCase):
     def lane_builds(self, docker):
         return [os.path.basename(call[-1]) for call in docker if call[:2] == ["buildx", "build"] and "checked" in call]
 
-    def go_test_runs(self, docker, label):
-        return sum(1 for call in docker if call[0] == "run" and call[call.index("--name") + 1].startswith(
-            f"cliproxyapi-weekly-{label}-") and "go" in call)
+    def go_test_runs(self, label):
+        """How many test containers with this label got past the network check and ran go test."""
+        return sum(1 for name in self.state["go_test_runs"] if name.startswith(f"cliproxyapi-weekly-{label}-"))
 
     def assert_status(self, code, result, status):
         self.assertEqual(result["status"], status, result)
@@ -568,13 +583,14 @@ class BuilderTest(unittest.TestCase):
             "another container is attached": ({"network": dict(isolated, Containers={"abc": {"Name": "db"}})}, "attached"),
             "the container can still get out": ({"stock": dict(STOCK, probe={"isolated": False, "problems": ["reached 1.1.1.1:443"]})},
                                                  "reached 1.1.1.1:443"),
+            "the check failed despite an isolated report": ({"stock": dict(STOCK, probe_exit=97)}, "exited 97"),
         }
         for name, (scenario, needle) in cases.items():
             with self.subTest(name):
                 code, result, docker, _ = self.build(self.output(), dict({"stock": STOCK, "patched": PATCHED}, **scenario))
                 self.assert_status(code, result, "error")
                 self.assertIn(needle, result["reason"])
-                self.assertEqual(self.go_test_runs(docker, "go-test"), 0)
+                self.assertEqual(self.go_test_runs("go-test"), 0)
 
     def test_lane_must_show_the_contract_ran_the_exported_binary_unchanged(self):
         cases = {
@@ -679,6 +695,42 @@ class BuilderTest(unittest.TestCase):
                 tag = [call[call.index("--tag") + 1] for call in docker if "--load" in call][0]
                 self.assertIn(["image", "rm", tag], docker)
 
+    def test_only_one_builder_run_uses_the_test_network_at_a_time(self):
+        os.makedirs(self.lock_dir, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.lock_dir, "test-network.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, result, docker, _ = self.build(self.output())
+        self.assert_status(code, result, "error")
+        self.assertIn("another builder run", result["reason"])
+        self.assertEqual(docker, [])
+        code, _, _, _ = self.build(self.output())
+        self.assertEqual(code, 0)
+
+    def test_binary_changed_after_the_contract_is_not_packaged(self):
+        out = self.output()
+        code, result, docker, _ = self.build(out, {"stock": STOCK, "patched": dict(PATCHED, swap_binary_during_tests=True)})
+        self.assert_status(code, result, "error")
+        self.assertIn("changed after the contract ran it", result["reason"])
+        self.assertFalse(any("--load" in call and "--target" not in call for call in docker))
+        self.assertFalse(os.path.exists(os.path.join(out, "receipt.json")))
+
+    def test_archive_is_taken_back_when_its_receipt_cannot_be_published(self):
+        rename = os.rename
+
+        def failing_receipt(source, target):
+            if os.path.basename(target) == "receipt.json":
+                raise OSError(errno.EIO, "input/output error")
+            return rename(source, target)
+
+        out = self.output()
+        with mock.patch.object(bc.os, "rename", failing_receipt):
+            code, result, docker, _ = self.build(out)
+        self.assert_status(code, result, "error")
+        self.assertEqual([f for f in os.listdir(out) if f.endswith((".tar.gz", ".json")) and f != "result.json"], [])
+        self.assertTrue(os.listdir(os.path.join(out, "logs")))
+        tag = [call[call.index("--tag") + 1] for call in docker if "--load" in call and "--target" not in call][0]
+        self.assertIn(["image", "rm", tag], docker)
+
     def test_containerd_image_store_archive_is_accepted(self):
         out = self.output()
         code, result, docker, _ = self.build(out, {"stock": STOCK, "patched": PATCHED, "save": "containerd"})
@@ -742,9 +794,10 @@ class BuilderTest(unittest.TestCase):
             self.assertEqual(sorted(call["env"]), ["DOCKER_CONFIG", "DOCKER_HOST", "HOME", "LC_ALL", "PATH", "TZ"])
             self.assertEqual((call["env"]["DOCKER_HOST"], call["config"]), ("unix:///var/run/docker.sock", "{}"))
         containers = [call for call in docker if call[0] == "run"]
-        self.assertEqual(len(containers), 4)
+        self.assertEqual(len(containers), 2)
         for call in containers:
             options = call[:call.index("--log-driver") + 2]
+            self.assertEqual(call[len(options) + 1:], ["/bin/sh", "/tools/lane.sh", "go-test"])
             self.assertEqual(options[options.index("--network") + 1], "cliproxyapi-weekly-tests")
             for option in ("--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10001:10001"):
                 self.assertIn(option, options)
@@ -787,7 +840,7 @@ class BuilderTest(unittest.TestCase):
                 out = self.output()
                 code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED}, flakes=flakes)
                 self.assert_status(code, result, status)
-                self.assertEqual(self.go_test_runs(docker, "go-test-retry"), repeats)
+                self.assertEqual(self.go_test_runs("go-test-retry"), repeats)
                 with open(os.path.join(out, "stock", "go-test.log")) as handle:
                     self.assertEqual(handle.read(), stock["go_test_log"])
                 if status == "candidate":
@@ -818,43 +871,47 @@ class KnownFlakeTest(unittest.TestCase):
         }
         for name, (log, lane, expected) in cases.items():
             with self.subTest(name):
-                self.assertEqual(bc.known_flakes_only(log, 1, lane, V8_1_20_SOURCES), (expected, None))
+                self.assertEqual(bc.known_flakes_only(log, 1, lane, V8_1_20, V8_1_20_SOURCES), (expected, None))
+        with self.subTest("tunnel flake on a later release with the same tunnel code"):
+            self.assertEqual(bc.known_flakes_only(tunnel, 1, "stock", "1" * 40, V8_1_20_SOURCES), ([TUNNEL_TEST], None))
 
     def test_other_go_test_failures_get_no_repeat(self):
         tunnel, aistudio = testdata("tunnel-flake.jsonl"), testdata("aistudio-flake.jsonl")
         api = MODULE + "/internal/api"
         moved = dict(V8_1_20_SOURCES, **{"internal/wstunnel/handler.go": "0" * 40})
         cases = {
-            "cleanup error in the flaky test": (testdata("toy-cleanup.jsonl"), 1, "stock", V8_1_20_SOURCES, "other than its known failure"),
-            "log line in the flaky test": (testdata("toy-log.jsonl"), 1, "stock", V8_1_20_SOURCES, "other than its known failure"),
-            "another test exits the test binary": (testdata("toy-exit.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
-            "another test panics": (testdata("toy-panic.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
-            "another test times out": (testdata("toy-hang.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
-            "the package prints its own failure": (testdata("toy-testmain.jsonl"), 1, "stock", V8_1_20_SOURCES, "outside its tests"),
-            "AIStudio flake on the patched build": (aistudio, 1, "patched", V8_1_20_SOURCES, "without a known flake for the patched lane"),
-            "tunnel code changed since the flake was reproduced": (tunnel, 1, "stock", moved, "without a known flake for the stock lane"),
+            "cleanup error in the flaky test": (testdata("toy-cleanup.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
+            "log line in the flaky test": (testdata("toy-log.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
+            "another test exits the test binary": (testdata("toy-exit.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
+            "another test panics": (testdata("toy-panic.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
+            "another test times out": (testdata("toy-hang.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
+            "the package prints its own failure": (testdata("toy-testmain.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "outside its tests"),
+            "AIStudio flake on the patched build": (aistudio, 1, "patched", V8_1_20, V8_1_20_SOURCES, "without a known flake for the patched lane"),
+            "AIStudio flake on a later stock commit": (aistudio, 1, "stock", "1" * 40, V8_1_20_SOURCES,
+                                                       "without a known flake for the stock lane"),
+            "tunnel code changed since the flake was reproduced": (tunnel, 1, "stock", V8_1_20, moved, "without a known flake for the stock lane"),
             "same test, different failure": (edit(tunnel, '\\"servers\\":[]', '\\"servers\\":[{\\"uuid\\":\\"srv-b1\\"}]'),
-                                             1, "stock", V8_1_20_SOURCES, "other than its known failure"),
+                                             1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
             "another test also failed": (tunnel + go_test_log(MODULE + "/internal/config", "TestLoad", "    load_test.go:3: boom\n"),
-                                         1, "stock", V8_1_20_SOURCES, "without a known flake"),
-            "a subtest that never flaked": (aistudio.replace("/stream_end", "/stream_start"), 1, "stock", V8_1_20_SOURCES,
+                                         1, "stock", V8_1_20, V8_1_20_SOURCES, "without a known flake"),
+            "a subtest that never flaked": (aistudio.replace("/stream_end", "/stream_start"), 1, "stock", V8_1_20, V8_1_20_SOURCES,
                                             "without a known flake"),
             "the flake's parent failed on its own": (add_after(aistudio, '"Output":"=== RUN   ' + AISTUDIO_TEST + '\\n"', {
                 "Action": "output", "Package": MODULE + "/internal/runtime/executor", "Test": AISTUDIO_TEST,
-                "Output": "    aistudio_executor_test.go:700: setup broke\n"}), 1, "stock", V8_1_20_SOURCES, "its own output"),
+                "Output": "    aistudio_executor_test.go:700: setup broke\n"}), 1, "stock", V8_1_20, V8_1_20_SOURCES, "its own output"),
             "the package passes despite the failed test": (edit(tunnel, f'"Action":"fail","Package":"{api}","Elapsed"',
                                                                 f'"Action":"pass","Package":"{api}","Elapsed"'),
-                                                           1, "stock", V8_1_20_SOURCES, "passed with a failed test"),
+                                                           1, "stock", V8_1_20, V8_1_20_SOURCES, "passed with a failed test"),
             "a package failed to build": (tunnel + json.dumps({"ImportPath": MODULE + "/internal/config", "Action": "build-fail"}) + "\n",
-                                          1, "stock", V8_1_20_SOURCES, "not a test event"),
-            "output that is not a test event": (tunnel + "go: inconsistent vendoring\n", 1, "stock", V8_1_20_SOURCES, "not a test event"),
-            "the suite timed out": (tunnel, 124, "stock", V8_1_20_SOURCES, "timed out"),
+                                          1, "stock", V8_1_20, V8_1_20_SOURCES, "not a test event"),
+            "output that is not a test event": (tunnel + "go: inconsistent vendoring\n", 1, "stock", V8_1_20, V8_1_20_SOURCES, "not a test event"),
+            "the suite timed out": (tunnel, 124, "stock", V8_1_20, V8_1_20_SOURCES, "timed out"),
             "no test failed": (json.dumps({"Action": "start", "Package": api}) + "\n" + json.dumps({"Action": "pass", "Package": api}),
-                               1, "stock", V8_1_20_SOURCES, "without a failed test"),
+                               1, "stock", V8_1_20, V8_1_20_SOURCES, "without a failed test"),
         }
-        for name, (log, code, lane, sources, needle) in cases.items():
+        for name, (log, code, lane, commit, sources, needle) in cases.items():
             with self.subTest(name):
-                flakes, reason = bc.known_flakes_only(log, code, lane, sources)
+                flakes, reason = bc.known_flakes_only(log, code, lane, commit, sources)
                 self.assertIsNone(flakes)
                 self.assertIn(needle, reason)
 
@@ -881,7 +938,7 @@ class Container:
                       "/proc/net/if_inet6": "00000000000000000000000000000001 01 80 10 80       lo\n",
                       "/proc/net/ipv6_route": "", "/proc/net/arp": ARP_HEADER}
         self.addresses = {"eth0": address}
-        self.answers, self.resolved, self.probed = {}, False, []
+        self.answers, self.resolved, self.has_ipv6, self.probed = {}, False, True, []
 
     def read(self, path):
         content = self.files[path]
@@ -899,12 +956,13 @@ class Container:
 
     def problems(self):
         observed = netcheck.observe(read=self.read, address_of=self.addresses.get, connect=self.connect,
-                                    resolves=lambda name, timeout: self.resolved)
+                                    resolves=lambda name, timeout: self.resolved, has_ipv6=lambda: self.has_ipv6)
         return netcheck.problems(**observed)
 
 
-def container(address="172.20.0.1", files=None, addresses=None, answers=None, resolved=False):
+def container(address="172.20.0.1", files=None, addresses=None, answers=None, resolved=False, has_ipv6=True):
     box = Container(address)
+    box.has_ipv6 = has_ipv6
     box.files.update(files or {})
     box.addresses.update(addresses or {})
     box.answers.update(answers or {})
@@ -918,8 +976,9 @@ class NetworkCheckTest(unittest.TestCase):
             # Docker 28+ gives the only container the network's first address when the gateway mode is isolated.
             "container holds the first address": (container("172.20.0.1"), "172.20.0.2:9"),
             "container holds a later address": (container("172.20.0.2"), "172.20.0.1:9"),
-            "kernel without IPv6": (container(files={"/proc/net/if_inet6": FileNotFoundError(2, "missing"),
-                                                     "/proc/net/ipv6_route": FileNotFoundError(2, "missing")}), "172.20.0.2:9"),
+            "kernel without IPv6": (container(has_ipv6=False, files={"/proc/net/if_inet6": FileNotFoundError(2, "missing"),
+                                                                     "/proc/net/ipv6_route": FileNotFoundError(2, "missing")}),
+                                    "172.20.0.2:9"),
         }
         for name, (box, target) in cases.items():
             with self.subTest(name):
@@ -935,6 +994,10 @@ class NetworkCheckTest(unittest.TestCase):
                                     "cannot read /proc/net/route"),
             "neighbor table unreadable": (container(files={"/proc/net/arp": PermissionError(13, "denied")}),
                                           "cannot read /proc/net/arp"),
+            "IPv6 addresses unreadable": (container(files={"/proc/net/if_inet6": PermissionError(13, "denied")}),
+                                          "cannot read /proc/net/if_inet6"),
+            "IPv6 files missing on a kernel with IPv6": (container(files={"/proc/net/if_inet6": FileNotFoundError(2, "missing")}),
+                                                         "cannot read /proc/net/if_inet6"),
             "route line that does not parse": (container(files={"/proc/net/route": routes + "eth0\tZZ\n"}), "cannot parse"),
             "route whose mask does not fit its destination": (container(files={"/proc/net/route": routes + route_line(
                 "eth0", "10.0.0.5", "0.0.0.0", "255.0.0.0")}), "cannot parse"),

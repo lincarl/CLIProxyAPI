@@ -1,8 +1,8 @@
 #!/bin/sh
-# Usage: lane.sh <step>...  (gofmt, build, seal, contract, verify)
+# Usage: lane.sh <step>...  (gofmt, build, seal, contract, verify, go-test)
 # lane.Dockerfile runs gofmt and build as builder, seal and verify as root and contract as the
-# contract user. Each tool step writes <step>.log and <step>.exit; the builder on the host
-# decides what they mean.
+# contract user; build_candidate.py runs go-test in the go test container. Each other step
+# writes <step>.log and <step>.exit; the builder on the host decides what they mean.
 set -u
 # /go/bin comes first in the Go image and anyone may write it, so it is left out.
 PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -50,6 +50,12 @@ for step in "$@"; do
       if built; then
         (cd /opt/tested && sha256sum CLIProxyAPI contract.py >/opt/evidence/after.sha256)
       fi ;;
+    # Runs in the go test container. No test code runs unless the network check passes; the
+    # check's report goes to stderr and the tests' output to stdout. build_candidate.py reads
+    # exit 97 as NETCHECK_FAILED.
+    go-test)
+      python3 -I /tools/netcheck.py >&2 || exit 97
+      cd /app && exec timeout --kill-after=30 3600 go test -json -count=1 ./... 2>&1 ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done
