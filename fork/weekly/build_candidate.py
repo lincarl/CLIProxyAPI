@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -67,12 +68,16 @@ CRASH_MARKERS = ("DATA RACE", "test timed out", "[setup failed]", "[build failed
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
 TIMEOUTS = {"git": 120, "fetch": 900, "lane": 3 * 3600, "image": 1800, "docker": 300, "save": 1800}
+# Upper bounds for files the lanes export, so a hostile or broken lane cannot exhaust memory.
+READ_LIMITS = {"exit": 64, "log": 64 << 20, "go-test.log": 1 << 30, "contract.json": 16 << 20, "binary": 512 << 20}
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILDER_FILES = ("build_candidate.py", "lane.sh", "lane.Dockerfile", "runtime.Dockerfile")
 TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 PATCH_REF_RE = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
 PATH_RE = re.compile(r"/[A-Za-z0-9._/+-]*")
+UNPRINTABLE_RE = re.compile(r"[^\t\n\x20-\x7e]")
 
 
 class Stop(Exception):
@@ -84,9 +89,15 @@ class Stop(Exception):
 
 
 def isolated_git_env(home):
-    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "XDG_CONFIG_HOME": home,
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+    return {"PATH": SAFE_PATH, "HOME": home, "XDG_CONFIG_HOME": home, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
             "LC_ALL": "C", "TZ": "UTC"}
+
+
+def clip(text, limit=300):
+    """Tool output made safe to show: printable ASCII only, at most limit characters."""
+    text = UNPRINTABLE_RE.sub("?", text)
+    return text if len(text) <= limit else text[:limit] + f"... ({len(text) - limit} more characters)"
 
 
 def stable_tag(value):
@@ -118,10 +129,10 @@ def private_empty_dir(value):
         raise argparse.ArgumentTypeError(f"{path} does not exist: {err.strerror}")
     if not PATH_RE.fullmatch(path):
         raise argparse.ArgumentTypeError(f"{path} must use only letters, digits and ._/+-")
-    if not stat.S_ISDIR(info.st_mode):
-        raise argparse.ArgumentTypeError(f"{path} is not a directory (symlinks are refused)")
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise argparse.ArgumentTypeError(f"{path} must be owned by this user with no group or other access (mode 0700)")
+    if not stat.S_ISDIR(info.st_mode) or os.path.realpath(path) != path:
+        raise argparse.ArgumentTypeError(f"{path} is not a directory reached without symlinks")
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise argparse.ArgumentTypeError(f"{path} must be owned by this user with mode 0700")
     if os.listdir(path):
         raise argparse.ArgumentTypeError(f"{path} is not empty")
     return path
@@ -136,7 +147,10 @@ def parse_args(argv):
     parser.add_argument("--patch-ref", required=True, type=patch_ref, help="fork branch holding the reviewed patch series")
     parser.add_argument("--patch-tip", required=True, type=full_sha, help="commit the fork branch must point to")
     parser.add_argument("--output", required=True, type=private_empty_dir, help="existing, empty, mode 0700 directory for results")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.tag == args.patch_base_tag and args.upstream_commit != args.patch_base_commit:
+        parser.error(f"--upstream-commit and --patch-base-commit pin {args.tag} to two different commits")
+    return args
 
 
 def version(tag):
@@ -151,37 +165,72 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def read_regular(root, name, limit):
+    """Return the bytes of the regular file root/name, or None when it does not exist.
+
+    Raises Stop when a path component is a symlink or the file is a FIFO, device or other
+    non-regular file, or when it is larger than limit bytes. Opening never blocks."""
+    shown = os.path.join(os.path.basename(root), name)
+    fds = []
+    try:
+        try:
+            fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC))
+            parts = name.split("/")
+            for part in parts[:-1]:
+                fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None
+        except OSError as err:
+            raise Stop("error", f"{shown} is not a regular file reached without symlinks ({err.strerror})")
+        info = os.fstat(fds[-1])
+        if not stat.S_ISREG(info.st_mode):
+            raise Stop("error", f"{shown} is not a regular file")
+        if info.st_size > limit:
+            raise Stop("error", f"{shown} is larger than {limit} bytes")
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fds[-1], min(1 << 20, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise Stop("error", f"{shown} grew past {limit} bytes while being read")
+        return b"".join(chunks)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
 def tail(path, lines=25):
     try:
-        with open(path, "rb") as handle:
-            handle.seek(max(0, os.path.getsize(path) - 8192))
-            return "\n".join(handle.read().decode("utf-8", "replace").splitlines()[-lines:])
-    except OSError:
+        data = read_regular(os.path.dirname(path), os.path.basename(path), READ_LIMITS["log"]) or b""
+    except Stop:
         return ""
+    return clip("\n".join(data[-8192:].decode("utf-8", "replace").splitlines()[-lines:]), 2000)
 
 
 def describe(code):
     if code is None:
         return "did not run"
-    return {124: "timed out", 137: "was killed after timing out"}.get(code, f"exited {code}")
+    return {124: "timed out", 137: "was killed (timeout or out of memory)"}.get(code, f"exited {code}")
 
 
 def read_lane(path):
-    def text(name):
-        try:
-            with open(os.path.join(path, name), errors="replace") as handle:
-                return handle.read()
-        except OSError:
-            return None
+    def text(name, limit):
+        data = read_regular(path, name, limit)
+        return None if data is None else data.decode("utf-8", "replace")
 
     def code(name):
-        value = (text(name + ".exit") or "").strip()
-        return int(value) if re.fullmatch(r"[0-9]+", value) else None
+        value = (text(name + ".exit", READ_LIMITS["exit"]) or "").strip()
+        return int(value) if re.fullmatch(r"[0-9]{1,3}", value) else None
 
     return {"path": path, "gofmt": code("gofmt"), "build": code("build"), "go_test": code("go-test"),
-            "go_test_log": text("go-test.log") or "", "go_test_retry": None,
-            "contract": code("contract"), "report": text("contract.json"),
-            "unformatted": sorted({line.strip() for line in (text("gofmt.log") or "").splitlines() if line.strip()})}
+            "go_test_log": text("go-test.log", READ_LIMITS["go-test.log"]) or "", "go_test_retry": None,
+            "contract": code("contract"), "report": text("contract.json", READ_LIMITS["contract.json"]),
+            "unformatted": sorted({line.strip() for line in (text("gofmt.log", READ_LIMITS["log"]) or "").splitlines()
+                                   if line.strip()})}
 
 
 def known_flakes_only(log_text, code):
@@ -198,7 +247,7 @@ def known_flakes_only(log_text, code):
         except ValueError:
             event = None
         if not isinstance(event, dict):
-            return None, f"go test printed a line that is not a test event: {line[:200]!r}"
+            return None, f"go test printed a line that is not a test event: {clip(repr(line), 200)}"
         package, test, action = event.get("Package") or event.get("ImportPath"), event.get("Test"), event.get("Action")
         if action == "build-fail" or event.get("FailedBuild"):
             return None, f"{package} failed to build"
@@ -233,7 +282,7 @@ def known_flakes_only(log_text, code):
         lines = [line.strip() for line in text.splitlines()]
         crash = [line for line in lines if line.startswith(("panic:", "fatal error:")) or any(m in line for m in CRASH_MARKERS)]
         if crash:
-            return None, f"go test output shows a crash or setup failure: {crash[:3]}"
+            return None, f"go test output shows a crash or setup failure: {clip(repr(crash[:3]))}"
     return sorted(t for _, t in known), None
 
 
@@ -328,13 +377,16 @@ def check_patched(lane, stock_lane, stock_results):
     return results
 
 
-def check_binary(path, commit):
-    with open(path, "rb") as handle:
-        data = handle.read()
+def check_binary(root, name, commit):
+    """Return the bytes of the lane's binary after checking that it is an x86-64 ELF stamped with commit."""
+    data = read_regular(root, name, READ_LIMITS["binary"])
+    if data is None:
+        raise Stop("error", f"{root}/{name} is missing")
     if data[:5] != b"\x7fELF\x02" or data[18:20] != b"\x3e\x00":
-        raise Stop("error", f"{path} is not a 64-bit x86-64 ELF binary")
+        raise Stop("error", f"{root}/{name} is not a 64-bit x86-64 ELF binary")
     if commit.encode() not in data:
-        raise Stop("error", f"{path} does not carry the commit stamp {commit}")
+        raise Stop("error", f"{root}/{name} does not carry the commit stamp {commit}")
+    return data
 
 
 def verify_archive(path, image_id, local_tag, expected):
@@ -401,14 +453,17 @@ class Builder:
                 handle.write(proc.stdout)
         return proc
 
-    def must(self, proc, log, what, status="error"):
+    def must(self, proc, log, what, status="error", raw=False):
         if proc.returncode != 0:
             raise Stop(status, f"{what} {describe(proc.returncode)}: {tail(os.path.join(self.logs, log), 8)}")
-        return proc.stdout.decode().strip() if proc.stdout is not None else ""
+        if raw:
+            return proc.stdout
+        return proc.stdout.decode("utf-8", "replace").strip() if proc.stdout is not None else ""
 
     def git(self, *args, timeout=TIMEOUTS["git"], extra_env=None, check=True):
         config = ["core.hooksPath=/dev/null", "credential.helper=", "protocol.allow=never", "core.autocrlf=false",
-                  "core.fsmonitor=false", "rerere.enabled=false", "gc.auto=0", "maintenance.auto=false",
+                  "core.attributesFile=/dev/null", "core.fsmonitor=false", "rerere.enabled=false", "gc.auto=0",
+                  "maintenance.auto=false",
                   "commit.gpgSign=false", "advice.detachedHead=false", "fetch.fsckObjects=true"]
         config += [f"protocol.{scheme}.allow=always" for scheme in self.schemes]
         env = isolated_git_env(os.path.join(self.scratch, "home"))
@@ -433,6 +488,7 @@ class Builder:
             raise Stop("refused", f"{a.tag} is older than the patch base {a.patch_base_tag}")
 
         print("== verify official tags and the fork patch branch", flush=True)
+        # parse_args refuses one tag with two pins, so this keeps every pin.
         tags = {a.tag: a.upstream_commit, a.patch_base_tag: a.patch_base_commit}
         official = self.remote_refs(OFFICIAL_URL, [f"refs/tags/{t}{peel}" for t in tags for peel in ("", "^{}")])
         for tag, expected in tags.items():
@@ -470,15 +526,21 @@ class Builder:
                            f"{commit} has parents {parents}, expected [{previous}]")
             commits.append(commit)
             previous = commit
-        if self.git("merge-base", "--is-ancestor", commits[0], a.upstream_commit, check=False).returncode == 0:
+        contained = self.git("merge-base", "--is-ancestor", commits[0], a.upstream_commit, check=False).returncode
+        if contained not in (0, 1):
+            raise Stop("error", f"git merge-base {describe(contained)}: {tail(os.path.join(self.logs, 'git.log'), 4)}")
+        if contained == 0:
             raise Stop("refused", f"the patch series starts with {commits[0]}, which official {a.tag} already "
                        f"contains, so the series does not start at {a.patch_base_tag}")
         self.commits = [{"commit": c, "subject": self.git("log", "-1", "--format=%s", c)} for c in commits]
+        for commit, label in [(a.patch_base_commit, f"official {a.patch_base_tag}"), (a.upstream_commit, f"official {a.tag}")] \
+                + [(c, f"patch commit {c}") for c in commits]:
+            self.refuse_attributes(commit, label)
 
         self.contract = os.path.join(self.scratch, "contract.py")
         with open(self.contract, "wb") as handle:
-            handle.write(self.git_blob(f"{a.patch_tip}:{CONTRACT_PATH}"))
-        dockerfile = hashlib.sha256(self.git_blob(f"{a.upstream_commit}:Dockerfile")).hexdigest()
+            handle.write(self.regular_blob(a.patch_tip, CONTRACT_PATH, ("100644", "100755")))
+        dockerfile = hashlib.sha256(self.regular_blob(a.upstream_commit, "Dockerfile")).hexdigest()
         if dockerfile != UPSTREAM_DOCKERFILE_SHA256:
             raise Stop("refused", f"the upstream Dockerfile at {a.tag} changed (sha256 {dockerfile}); review "
                        "fork/weekly/runtime.Dockerfile against it and update UPSTREAM_DOCKERFILE_SHA256")
@@ -494,22 +556,40 @@ class Builder:
 
         self.stage = "replay"
         candidate, replayed = self.replay()
+        self.refuse_attributes(candidate, f"the replayed candidate {candidate}")
+        config_example = self.regular_blob(candidate, "config.example.yaml")
         self.stage = "patched"
         patched = self.lane("patched", candidate)
         patched_results = check_patched(patched, stock, stock_results)
-        binary = os.path.join(patched["path"], "CLIProxyAPI")
-        check_binary(binary, candidate)
+        binary = check_binary(patched["path"], "CLIProxyAPI", candidate)
 
         self.stage = "package"
-        receipt = self.package(candidate, replayed, binary, stock_results, patched_results)
+        receipt = self.package(candidate, replayed, binary, config_example, stock_results, patched_results)
         return "candidate", f"candidate {candidate} for {a.tag} is image {receipt['image']['id']}", {"receipt": "receipt.json"}
 
-    def git_blob(self, spec):
-        proc = self.run(["git", "cat-file", "blob", spec], "git.log", TIMEOUTS["git"], capture=True,
-                        env=isolated_git_env(os.path.join(self.scratch, "home")), cwd=self.repo)
-        if proc.returncode != 0:
-            raise Stop("refused", f"cannot read {spec}: {tail(os.path.join(self.logs, 'git.log'), 3)}")
-        return proc.stdout
+    def regular_blob(self, commit, path, modes=("100644",)):
+        """Return the content of path at commit, which must be a regular file with one of modes,
+        so that a symlink in the tree never stands in for the file."""
+        entry = self.git("ls-tree", "-z", commit, "--", path).rstrip("\0")
+        meta, _, name = entry.partition("\t")
+        fields = meta.split(" ")
+        if name != path or len(fields) != 3:
+            raise Stop("refused", f"{path} is missing at {commit}")
+        mode, kind, blob = fields
+        if kind != "blob" or mode not in modes:
+            what = "a symlink" if mode == "120000" else f"mode {mode} {kind}"
+            raise Stop("refused", f"{path} at {commit} is {what}, not a regular file")
+        proc = self.git("cat-file", "blob", blob, check=False)
+        return self.must(proc, "git.log", f"reading {path} at {commit}", raw=True)
+
+    def refuse_attributes(self, commit, label):
+        # Git applies .gitattributes during git archive (export-ignore, export-subst, eol)
+        # and cherry-pick (merge drivers), which would make the built tree differ from the
+        # recorded one or turn a conflict into a success.
+        names = self.git("ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+        found = sorted(n for n in names if n.rsplit("/", 1)[-1] == ".gitattributes")
+        if found:
+            raise Stop("refused", f"{label} contains {', '.join(found)}; the builder does not support .gitattributes")
 
     def resolve(self, ref):
         proc = self.docker("buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", ref, capture=True)
@@ -530,11 +610,13 @@ class Builder:
         os.makedirs(os.path.join(context, "src"))
         archive = context + ".tar"
         self.git("archive", "--format=tar", "-o", archive, commit)
-        self.must(self.run(["tar", "-x", "-f", archive, "-C", os.path.join(context, "src")], "git.log", TIMEOUTS["git"]),
-                  "git.log", "unpacking the source")
+        self.must(self.run(["tar", "-x", "-f", archive, "-C", os.path.join(context, "src")], "git.log", TIMEOUTS["git"],
+                           env={"PATH": SAFE_PATH, "LC_ALL": "C"}), "git.log", "unpacking the source")
         os.remove(archive)
-        shutil.copyfile(os.path.join(HERE, "lane.sh"), os.path.join(context, "lane.sh"))
-        shutil.copyfile(self.contract, os.path.join(context, "contract.py"))
+        for tool, source in (("lane.sh", os.path.join(HERE, "lane.sh")), ("contract.py", self.contract)):
+            shutil.copyfile(source, os.path.join(context, tool))
+            # COPY keeps this mode, and the lane's unprivileged users must read the root-owned copies.
+            os.chmod(os.path.join(context, tool), 0o644)
         dest = os.path.join(self.out, name)
         self.lane_build(context, "result", dest, commit, f"{name}-lane.log")
         lane = read_lane(dest)
@@ -577,21 +659,21 @@ class Builder:
         self.git("update-ref", "refs/heads/candidate", candidate)
         return candidate, replayed
 
-    def package(self, candidate, replayed, binary, stock_results, patched_results):
+    def package(self, candidate, replayed, binary, config_example, stock_results, patched_results):
         a = self.args
         print("== package the tested binary", flush=True)
         context = os.path.join(self.scratch, "runtime")
         os.makedirs(context)
-        files = {"CLIProxyAPI/CLIProxyAPI": binary,
-                 "CLIProxyAPI/config.example.yaml": os.path.join(self.scratch, "patched", "src", "config.example.yaml")}
+        files = {"CLIProxyAPI/CLIProxyAPI": (binary, 0o755), "CLIProxyAPI/config.example.yaml": (config_example, 0o644)}
         expected = {}
-        for name, source in files.items():
+        for name, (data, mode) in files.items():
             target = os.path.join(context, os.path.basename(name))
-            shutil.copyfile(source, target)
-            expected[name] = sha256_file(source)
+            with open(target, "xb") as handle:
+                handle.write(data)
+            os.chmod(target, mode)
+            expected[name] = hashlib.sha256(data).hexdigest()
             if sha256_file(target) != expected[name]:
-                raise Stop("error", f"copying {source} changed its contents")
-        os.chmod(os.path.join(context, "CLIProxyAPI"), 0o755)
+                raise Stop("error", f"writing {target} changed its contents")
 
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         local_tag = f"{IMAGE_REPOSITORY}:{a.tag}-{candidate[:12]}-{stamp}-{os.urandom(3).hex()}"
@@ -651,23 +733,34 @@ class Builder:
         return receipt
 
 
+class Interrupted(Exception):
+    pass
+
+
+def interrupt(signum, frame):
+    raise Interrupted(f"interrupted by {signal.Signals(signum).name}")
+
+
 def main(argv=None):
     try:
         args = parse_args(argv)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
     builder = Builder(args)
-    os.makedirs(builder.logs)
     details = {}
+    previous = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
+        os.makedirs(builder.logs)
         status, reason, details = builder.build()
     except Stop as stop:
         status, reason, details = stop.status, stop.reason, stop.details
-    except Exception as err:
-        status, reason = "error", f"unexpected {type(err).__name__}: {err}; see logs/traceback.txt"
-        with open(os.path.join(builder.logs, "traceback.txt"), "w") as handle:
+    except (Exception, KeyboardInterrupt) as err:
+        status, reason = "error", f"unexpected {type(err).__name__}: {clip(str(err))}; see traceback.txt"
+        with open(os.path.join(args.output, "traceback.txt"), "w") as handle:
             traceback.print_exc(file=handle)
     finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
         shutil.rmtree(builder.scratch, ignore_errors=True)
     result = {"status": status, "exit_code": EXIT_CODES[status], "stage": builder.stage, "reason": reason,
               "details": details, "inputs": {k: v for k, v in vars(args).items() if k != "output"},
