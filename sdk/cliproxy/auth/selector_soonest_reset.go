@@ -52,7 +52,7 @@ type SoonestResetSelector struct {
 }
 
 // maxSoonestResetProbeEntries bounds the probe record. Records of removed credentials are
-// dropped through InvalidateAuth; the bound only guards against unbounded growth. At the
+// dropped through ForgetAuth; the bound only guards against unbounded growth. At the
 // bound, credentials without a record are no longer probed: they rank as probed with an
 // unknown weekly reset until an answer reports their reset. Recorded credentials keep their
 // one probe per rollover, and nothing is evicted, so no credential is probed twice.
@@ -71,9 +71,9 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 	return s.pickReserving(rotationKey(provider, model), available, now, !quotaObservationSkipped(ctx)), nil
 }
 
-// InvalidateAuth forgets the probe record of a removed credential. The rotation needs no
-// cleanup: it resumes after the ID picked last whether or not that credential remains.
-func (s *SoonestResetSelector) InvalidateAuth(authID string) {
+// ForgetAuth forgets the probe record of a removed or disabled credential. The rotation needs
+// no cleanup: it resumes after the ID picked last whether or not that credential remains.
+func (s *SoonestResetSelector) ForgetAuth(authID string) {
 	if s == nil {
 		return
 	}

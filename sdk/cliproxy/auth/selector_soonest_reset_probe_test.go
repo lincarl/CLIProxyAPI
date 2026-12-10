@@ -390,7 +390,7 @@ func TestSoonestResetSelectorPick_ConcurrentProbesOncePerCredential(t *testing.T
 	}
 }
 
-func TestSoonestResetSelector_InvalidateAuthReArmsProbe(t *testing.T) {
+func TestSoonestResetSelector_ForgetAuthReArmsProbe(t *testing.T) {
 	t.Parallel()
 
 	wall := soonestResetTestNow
@@ -398,17 +398,17 @@ func TestSoonestResetSelector_InvalidateAuthReArmsProbe(t *testing.T) {
 	a := &Auth{ID: "a", Provider: "claude"}
 	b := soonestResetClaude("b", wall, soonestResetDay, "allowed")
 	assertSoonestResetPicks(t, "probe then known", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
-	selector.InvalidateAuth("a")
+	selector.ForgetAuth("a")
 	assertSoonestResetPicks(t, "re-added credential is probed again", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
 
 	affinity := NewSessionAffinitySelector(selector)
 	t.Cleanup(affinity.Stop)
-	affinity.InvalidateAuth("a")
+	affinity.ForgetAuth("a")
 	selector.mu.Lock()
 	_, kept := selector.probes["a"]
 	selector.mu.Unlock()
 	if kept {
-		t.Fatal("session affinity did not forward InvalidateAuth to its soonest-reset fallback")
+		t.Fatal("session affinity did not forward ForgetAuth to its soonest-reset fallback")
 	}
 }
 
@@ -428,7 +428,7 @@ func TestSoonestResetSelector_ProbeRecordIsBounded(t *testing.T) {
 
 // At the bound, nothing is evicted: a credential without a record is not probed and ranks
 // as probed with an unknown reset, recorded credentials stay probed (and still get one
-// probe per rollover), and a slot freed by InvalidateAuth lets a new credential be probed.
+// probe per rollover), and a slot freed by ForgetAuth lets a new credential be probed.
 func TestSoonestResetSelector_FullProbeRecordStopsNewProbes(t *testing.T) {
 	t.Parallel()
 
@@ -461,7 +461,7 @@ func TestSoonestResetSelector_FullProbeRecordStopsNewProbes(t *testing.T) {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d without fresh", size, recordedFresh, maxSoonestResetProbeEntries)
 	}
 
-	selector.InvalidateAuth(id(0))
+	selector.ForgetAuth(id(0))
 	assertSoonestResetPicks(t, "freed slot allows one probe", soonestResetPicks(selector, wall, 3, fresh, b), "fresh", "b", "b")
 	if size, recordedFresh := records(); size != maxSoonestResetProbeEntries || !recordedFresh {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d with fresh", size, recordedFresh, maxSoonestResetProbeEntries)

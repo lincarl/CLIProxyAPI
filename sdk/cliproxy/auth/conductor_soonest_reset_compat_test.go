@@ -478,3 +478,21 @@ func TestManagerSoonestResetUsedUpTopTierYieldsToLowerTier(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerSoonestResetAffinityReleaseWithoutAffinity(t *testing.T) {
+	f := newSoonestResetFixture(t, "release", false)
+	f.mu.Lock()
+	f.quiet["a"] = true
+	f.mu.Unlock()
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	// The v8 session-affinity release for a's bindings, with session affinity disabled.
+	if result := f.manager.InvalidateAuthSessionAffinity(f.prefix + "a"); result.Active || result.Removed != 0 {
+		t.Fatalf("release without session affinity = %+v, want inactive with nothing removed", result)
+	}
+	if got := f.served(t, 2); !slices.Equal(got, []string{"b", "b"}) {
+		t.Fatalf("after the release served %v, want [b b]: a's spent probe must stay spent", got)
+	}
+}
