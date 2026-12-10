@@ -31,7 +31,7 @@ for step in "$@"; do
         run contract 1800 python3 -I "$contract" --binary "$out/CLIProxyAPI" \
           --workdir "$(mktemp -d)/run" --report "$out/contract.json"
       fi ;;
-    go-test) run go-test 3600 go test -count=1 ./... ;;
+    go-test) run go-test 3600 go test -json -count=1 ./... ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done

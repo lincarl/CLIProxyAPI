@@ -51,6 +51,19 @@ SOONEST_CHECKS = (
     "with session affinity, new sessions go to the earliest weekly reset",
 )
 
+GO_MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
+# Upstream tests reproduced as intermittent on an unchanged official release, with
+# the failure each one shows then. When every failure of a go test run is one of
+# these, the suite runs once more in full. README.md gives the evidence.
+KNOWN_FLAKES = {
+    (GO_MODULE + "/internal/api", "TestServerWebsocketTunnel_EndToEndAndTenantIsolation"):
+        'unexpected initial server_list: {"type":"server_list","servers":[]}',
+    (GO_MODULE + "/internal/runtime/executor",
+     "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end"):
+        "timed out waiting for conductor result",
+}
+CRASH_MARKERS = ("DATA RACE", "test timed out", "[setup failed]", "[build failed]")
+
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
 TIMEOUTS = {"git": 120, "fetch": 900, "lane": 3 * 3600, "image": 1800, "docker": 300, "save": 1800}
@@ -166,13 +179,80 @@ def read_lane(path):
         return int(value) if re.fullmatch(r"[0-9]+", value) else None
 
     return {"path": path, "gofmt": code("gofmt"), "build": code("build"), "go_test": code("go-test"),
+            "go_test_log": text("go-test.log") or "", "go_test_retry": None,
             "contract": code("contract"), "report": text("contract.json"),
             "unformatted": sorted({line.strip() for line in (text("gofmt.log") or "").splitlines() if line.strip()})}
 
 
+def known_flakes_only(log_text, code):
+    """Return (flaky test names, None) when every failure in a `go test -json` log is a
+    KNOWN_FLAKES failure, else (None, reason)."""
+    if code != 1:
+        return None, f"go test {describe(code)}"
+    failed_tests, failed_packages, outputs = set(), set(), {}
+    for line in log_text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        if not isinstance(event, dict):
+            return None, f"go test printed a line that is not a test event: {line[:200]!r}"
+        package, test, action = event.get("Package") or event.get("ImportPath"), event.get("Test"), event.get("Action")
+        if action == "build-fail" or event.get("FailedBuild"):
+            return None, f"{package} failed to build"
+        if action == "output":
+            outputs.setdefault((package, test), []).append(event.get("Output") or "")
+        elif action == "fail" and test:
+            failed_tests.add((package, test))
+        elif action == "fail":
+            failed_packages.add(package)
+    if not failed_tests:
+        return None, "go test failed without a failed test"
+    known = {key for key in failed_tests if key in KNOWN_FLAKES}
+
+    def own_output(key):
+        return "".join(outputs.get(key, []))
+
+    def status_lines_only(key):
+        return all(line.startswith(("=== ", "--- ")) for line in own_output(key).splitlines() if line.strip())
+
+    unknown = sorted(f"{p} {t}" for p, t in failed_tests - known
+                     if not (status_lines_only((p, t)) and any(kp == p and kt.startswith(t + "/") for kp, kt in known)))
+    if unknown:
+        more = f" and {len(unknown) - 10} more" if len(unknown) > 10 else ""
+        return None, f"failed tests {unknown[:10]}{more}"
+    bare = sorted(failed_packages - {p for p, _ in failed_tests})
+    if bare:
+        return None, f"packages failed outside any test {bare}"
+    for key in sorted(known):
+        if KNOWN_FLAKES[key] not in own_output(key):
+            return None, f"{key[1]} failed without its known flake failure"
+    for text in [own_output(key) for key in known] + [own_output((p, None)) for p in failed_packages]:
+        lines = [line.strip() for line in text.splitlines()]
+        crash = [line for line in lines if line.startswith(("panic:", "fatal error:")) or any(m in line for m in CRASH_MARKERS)]
+        if crash:
+            return None, f"go test output shows a crash or setup failure: {crash[:3]}"
+    return sorted(t for _, t in known), None
+
+
+def go_test_problem(lane):
+    if lane["go_test"] == 0:
+        return None
+    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"])
+    if flakes is None:
+        return f"go test ./... {describe(lane['go_test'])}: {reason}"
+    if lane["go_test_retry"] != 0:
+        return (f"go test ./... failed only with known upstream flakes {flakes}, "
+                f"and its full repeat {describe(lane['go_test_retry'])}")
+    return None
+
+
 def lane_problems(lane):
-    steps = (("gofmt -l .", "gofmt"), ("go build", "build"), ("go test ./...", "go_test"))
-    return [f"{label} {describe(lane[key])}" for label, key in steps if lane[key] != 0]
+    steps = (("gofmt -l .", "gofmt"), ("go build", "build"))
+    problems = [f"{label} {describe(lane[key])}" for label, key in steps if lane[key] != 0]
+    return problems + [p for p in [go_test_problem(lane)] if p]
 
 
 def contract_checks(lane):
@@ -456,14 +536,24 @@ class Builder:
         shutil.copyfile(os.path.join(HERE, "lane.sh"), os.path.join(context, "lane.sh"))
         shutil.copyfile(self.contract, os.path.join(context, "contract.py"))
         dest = os.path.join(self.out, name)
-        log = f"{name}-lane.log"
+        self.lane_build(context, "result", dest, commit, f"{name}-lane.log")
+        lane = read_lane(dest)
+        flakes = known_flakes_only(lane["go_test_log"], lane["go_test"])[0] if lane["go_test"] else None
+        if flakes:
+            print(f"== {name} lane: go test failed only with known upstream flakes {flakes}; "
+                  "running the full suite once more", flush=True)
+            retry = dest + "-retry"
+            self.lane_build(context, "retest-result", retry, commit, f"{name}-retry.log")
+            lane["go_test_retry"] = read_lane(retry)["go_test"]
+        return lane
+
+    def lane_build(self, context, target, dest, commit, log):
         proc = self.docker("buildx", "build", "--platform", PLATFORM, "--no-cache", "--provenance=false", "--sbom=false",
-                           "--progress=plain", "--file", os.path.join(HERE, "lane.Dockerfile"), "--target", "result",
+                           "--progress=plain", "--file", os.path.join(HERE, "lane.Dockerfile"), "--target", target,
                            "--build-arg", f"GO_IMAGE={self.go_image}", "--build-arg", f"VERSION={self.args.tag}",
                            "--build-arg", f"COMMIT={commit}", "--build-arg", f"BUILD_DATE={self.build_date(commit)}",
                            "--output", f"type=local,dest={dest}", context, log=log, timeout=TIMEOUTS["lane"])
-        self.must(proc, log, f"the {name} lane build")
-        return read_lane(dest)
+        self.must(proc, log, f"the {os.path.basename(dest)} lane build")
 
     def replay(self):
         a = self.args

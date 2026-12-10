@@ -47,13 +47,17 @@ elif args[:2] == ["buildx", "build"] and "--load" not in args:
     lane = scenario.get(os.path.basename(args[-1]), {})
     dest = [o for o in opt("--output") if o.startswith("type=local,dest=")][0].split("=", 2)[2]
     os.makedirs(dest)
+    if opt("--target") == ["retest-result"]:
+        write(os.path.join(dest, "go-test.exit"), "%d\n" % lane["retry_go_test"])
+        write(os.path.join(dest, "go-test.log"), lane.get("retry_go_test_log", ""))
+        sys.exit(0)
     write(os.path.join(dest, "gofmt.exit"), "0\n")
     write(os.path.join(dest, "gofmt.log"), "".join(f + "\n" for f in lane.get("gofmt", [])))
     write(os.path.join(dest, "build.exit"), "0\n")
     write(os.path.join(dest, "build.log"), "")
     write(os.path.join(dest, "CLIProxyAPI"), ELF + (build_arg("COMMIT") + build_arg("BUILD_DATE")).encode())
     write(os.path.join(dest, "go-test.exit"), "%d\n" % lane.get("go_test", 0))
-    write(os.path.join(dest, "go-test.log"), "ok\n")
+    write(os.path.join(dest, "go-test.log"), lane.get("go_test_log", ""))
     write(os.path.join(dest, "contract.exit"), "%d\n" % lane.get("contract_exit", 0))
     write(os.path.join(dest, "contract.log"), "")
     if lane.get("report") is not None:
@@ -109,6 +113,30 @@ def report(failed=(), drop=(), exit_code=None, unexpected=()):
 
 STOCK = {"contract_exit": 1, "report": report(failed=bc.SOONEST_CHECKS + ("a check the builder does not know",))}
 PATCHED = {"contract_exit": 0, "report": report()}
+
+MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
+TUNNEL_FLAKE = (MODULE + "/internal/api", "TestServerWebsocketTunnel_EndToEndAndTenantIsolation",
+                '    server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}\n')
+AISTUDIO_TEST = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure"
+AISTUDIO_FLAKE = (MODULE + "/internal/runtime/executor", AISTUDIO_TEST + "/stream_end",
+                  "    aistudio_executor_test.go:804: timed out waiting for conductor result\n")
+
+
+def go_test_log(*failures, extra=(), parent_output=""):
+    events = [{"Action": "start", "Package": MODULE + "/internal/config"},
+              {"Action": "output", "Package": MODULE + "/internal/config", "Output": "ok\n"},
+              {"Action": "pass", "Package": MODULE + "/internal/config"}]
+    for package, test, output in failures:
+        events += [{"Action": "run", "Package": package, "Test": test},
+                   {"Action": "output", "Package": package, "Test": test, "Output": output},
+                   {"Action": "fail", "Package": package, "Test": test}]
+        if "/" in test:
+            parent = test.split("/")[0]
+            events += [{"Action": "output", "Package": package, "Test": parent, "Output": parent_output + f"--- FAIL: {parent} (3.01s)\n"},
+                       {"Action": "fail", "Package": package, "Test": parent}]
+    for package in sorted({failure[0] for failure in failures}):
+        events += [{"Action": "output", "Package": package, "Output": "FAIL\n"}, {"Action": "fail", "Package": package}]
+    return "".join(json.dumps(event) + "\n" for event in events + list(extra))
 
 
 class Fixture:
@@ -403,6 +431,51 @@ class BuilderTest(unittest.TestCase):
         code, result, _, _ = self.build(self.output(), {"stock": STOCK, "patched": PATCHED, "image_architecture": "arm64"})
         self.assert_status(code, result, "error")
         self.assertIn("amd64", result["reason"])
+
+    def test_known_flake_gets_one_full_repeat_that_must_pass(self):
+        flaky = dict(STOCK, go_test=1, go_test_log=go_test_log(TUNNEL_FLAKE))
+        cases = {
+            "repeat passes": (dict(flaky, retry_go_test=0), "candidate", 1),
+            "repeat fails": (dict(flaky, retry_go_test=1), "stock-failed", 1),
+            "another test also failed": (dict(flaky, retry_go_test=0, go_test_log=go_test_log(
+                TUNNEL_FLAKE, (MODULE + "/internal/api", "TestServerRoutes", "    routes_test.go:9: boom\n"))), "stock-failed", 0),
+        }
+        for name, (stock, status, repeats) in cases.items():
+            with self.subTest(name):
+                out = self.output()
+                code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED})
+                self.assert_status(code, result, status)
+                self.assertEqual(sum(1 for call in docker if "retest-result" in call), repeats)
+                with open(os.path.join(out, "stock", "go-test.log")) as handle:
+                    self.assertEqual(handle.read(), stock["go_test_log"])
+
+
+class KnownFlakeTest(unittest.TestCase):
+    def test_only_reproduced_upstream_flakes_allow_a_repeat(self):
+        flakes, reason = bc.known_flakes_only(go_test_log(TUNNEL_FLAKE, AISTUDIO_FLAKE), 1)
+        self.assertEqual((sorted(flakes), reason), (sorted([TUNNEL_FLAKE[1], AISTUDIO_FLAKE[1]]), None))
+
+        config = MODULE + "/internal/config"
+        refused = {
+            "same test, different failure": (go_test_log((TUNNEL_FLAKE[0], TUNNEL_FLAKE[1],
+                '    server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[{"uuid":"srv-b1"}]}\n')), 1),
+            "another test also failed": (go_test_log(TUNNEL_FLAKE, (config, "TestLoad", "    load_test.go:3: boom\n")), 1),
+            "a package failed to build": (go_test_log(TUNNEL_FLAKE, extra=[{"ImportPath": config, "Action": "build-fail"}]), 1),
+            "a package failed outside any test": (go_test_log(TUNNEL_FLAKE, extra=[{"Action": "fail", "Package": config}]), 1),
+            "a subtest that never flaked": (go_test_log((AISTUDIO_FLAKE[0], AISTUDIO_TEST + "/http_resp", AISTUDIO_FLAKE[2])), 1),
+            "the flake's parent failed on its own": (go_test_log(AISTUDIO_FLAKE, parent_output="    aistudio_executor_test.go:700: setup broke\n"), 1),
+            "the flake panicked": (go_test_log((TUNNEL_FLAKE[0], TUNNEL_FLAKE[1], TUNNEL_FLAKE[2] + "panic: send on closed channel\n")), 1),
+            "the package crashed outside the flake": (go_test_log(TUNNEL_FLAKE, extra=[
+                {"Action": "output", "Package": TUNNEL_FLAKE[0], "Output": "fatal error: concurrent map writes\n"}]), 1),
+            "output that is not a test event": (go_test_log(TUNNEL_FLAKE) + "go: inconsistent vendoring\n", 1),
+            "the suite timed out": (go_test_log(TUNNEL_FLAKE), 124),
+            "no test failed": (go_test_log(), 1),
+        }
+        for name, (log, code) in refused.items():
+            with self.subTest(name):
+                flakes, reason = bc.known_flakes_only(log, code)
+                self.assertIsNone(flakes)
+                self.assertTrue(reason)
 
 
 if __name__ == "__main__":
