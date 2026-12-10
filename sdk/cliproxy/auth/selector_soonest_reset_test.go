@@ -676,6 +676,15 @@ func TestSoonestResetSelectorPick(t *testing.T) {
 		}
 		return auth
 	}
+	codexTier := func(id string, priority string, reset string, usedPercent string) *Auth {
+		auth := soonestResetAuth(id, "codex", time.Now().Add(-time.Minute), map[string]string{
+			"X-Codex-Secondary-Window-Minutes": "10080",
+			"X-Codex-Secondary-Reset-At":       reset,
+			"X-Codex-Secondary-Used-Percent":   usedPercent,
+		})
+		auth.Attributes = map[string]string{"priority": priority}
+		return auth
+	}
 	cooled := func(auth *Auth) *Auth {
 		next := time.Now().Add(30 * time.Minute)
 		auth.ModelStates = map[string]*ModelState{
@@ -720,11 +729,40 @@ func TestSoonestResetSelectorPick(t *testing.T) {
 			want: []string{"high-late", "high-late"},
 		},
 		{
-			name:     "exhausted credential in the higher tier still beats a lower tier",
+			name:     "a used-up Claude top tier yields to a usable lower tier",
 			provider: "claude",
 			auths: []*Auth{
 				weekly("high-exhausted", "10", in(96*time.Hour), map[string]string{"Anthropic-Ratelimit-Unified-7d-Status": "rejected"}),
+				weekly("low-late", "0", in(48*time.Hour), nil),
 				weekly("low-early", "0", in(time.Hour), nil),
+			},
+			want: []string{"low-early", "low-early"},
+		},
+		{
+			name:     "a top tier with one usable credential keeps its priority",
+			provider: "claude",
+			auths: []*Auth{
+				weekly("high-exhausted", "10", in(time.Hour), map[string]string{"Anthropic-Ratelimit-Unified-5h-Status": "rejected"}),
+				weekly("high-usable", "10", in(96*time.Hour), nil),
+				weekly("low-early", "0", in(time.Hour), nil),
+			},
+			want: []string{"high-usable", "high-usable"},
+		},
+		{
+			name:     "when every tier is used up the top tier is still the last resort",
+			provider: "claude",
+			auths: []*Auth{
+				weekly("high-exhausted", "10", in(96*time.Hour), map[string]string{"Anthropic-Ratelimit-Unified-7d-Status": "rejected"}),
+				weekly("low-exhausted", "0", in(time.Hour), map[string]string{"Anthropic-Ratelimit-Unified-5h-Status": "rejected"}),
+			},
+			want: []string{"high-exhausted", "high-exhausted"},
+		},
+		{
+			name:     "a used-up Codex top tier keeps its priority",
+			provider: "codex",
+			auths: []*Auth{
+				codexTier("high-exhausted", "10", in(96*time.Hour), "100"),
+				codexTier("low-early", "0", in(time.Hour), "10"),
 			},
 			want: []string{"high-exhausted", "high-exhausted"},
 		},
