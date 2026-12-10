@@ -1,11 +1,41 @@
 package auth
 
 import (
+	"context"
+	"net/http"
 	"strings"
 	"time"
+
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 const claudeWeeklyResetSignal = "Anthropic-Ratelimit-Unified-7d-Reset"
+
+func isClaudeProvider(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "claude")
+}
+
+// claudeQuotaHeadersObservedAt returns when a Claude answer's headers arrived. A stream
+// records its result when it ends, long after its headers, and newer answers may have been
+// observed in between. Other providers keep the time of the result.
+func claudeQuotaHeadersObservedAt(ctx context.Context, provider string, resultAt time.Time) time.Time {
+	if !isClaudeProvider(provider) {
+		return resultAt
+	}
+	if at := internallogging.GetResponseHeadersObservedAt(ctx); !at.IsZero() && at.Before(resultAt) {
+		return at
+	}
+	return resultAt
+}
+
+// observeAnswerHeaders is ObserveResponseHeadersForProvider, except that a Claude answer
+// whose headers arrived before the stored snapshot's leaves the snapshot in place.
+func (q *QuotaState) observeAnswerHeaders(provider string, headers http.Header, observedAt time.Time) bool {
+	if q == nil || (isClaudeProvider(provider) && observedAt.Before(q.ObservedAt)) {
+		return false
+	}
+	return q.ObserveResponseHeadersForProvider(provider, headers, observedAt)
+}
 
 // claudeAccountIdentity is the account a Claude credential belonged to when it was observed.
 type claudeAccountIdentity struct {
