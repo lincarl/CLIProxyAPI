@@ -96,7 +96,7 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 	accounts := make([]claudeAccountIdentity, len(auths))
 	for i, candidate := range auths {
 		if candidate != nil {
-			windows[i] = observedQuotaWindows(candidate.Provider, soonestResetRankingSignals(candidate), candidate.Quota.ObservedAt, now)
+			windows[i] = soonestResetWindows(candidate, now)
 			if isClaudeProvider(candidate.Provider) {
 				accounts[i] = claudeAccountIdentityOf(candidate)
 			}

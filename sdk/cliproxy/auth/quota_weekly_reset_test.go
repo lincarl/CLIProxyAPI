@@ -129,3 +129,67 @@ func TestQuotaObservationMergeKeepsTheNewerSnapshotsAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestSoonestResetSelector_RetainedResetAndFreshClaudeAnswers(t *testing.T) {
+	t.Parallel()
+
+	sparse := http.Header{"Retry-After": {"60"}}
+	weeklyRejectedWithoutReset := http.Header{
+		"Anthropic-Ratelimit-Unified-Status":    {"rejected"},
+		"Anthropic-Ratelimit-Unified-7d-Status": {"rejected"},
+	}
+	malformedReset := weeklyResetTestHeaders(weeklyResetTestNow)
+	malformedReset.Set("Anthropic-Ratelimit-Unified-7d-Reset", "unknown")
+
+	tests := []struct {
+		name string
+		// b reports bReset at weeklyResetTestNow, then answers later with second.
+		bReset   time.Duration
+		second   http.Header
+		secondAt time.Duration
+		pickAt   time.Duration
+		want     []string
+	}{
+		{
+			name:     "a fresh weekly rejection is not ended by a retained reset that had already passed",
+			bReset:   10 * time.Minute,
+			second:   weeklyRejectedWithoutReset,
+			secondAt: time.Hour,
+			pickAt:   time.Hour + time.Minute,
+			want:     []string{"a", "a"},
+		},
+		{
+			name:     "a malformed weekly reset falls back to the retained one",
+			bReset:   24 * time.Hour,
+			second:   malformedReset,
+			secondAt: time.Minute,
+			pickAt:   2 * time.Minute,
+			want:     []string{"b", "b"},
+		},
+		{
+			name:     "a retained reset that passed before a sparse answer still gets its rollover probe",
+			bReset:   10 * time.Minute,
+			second:   sparse,
+			secondAt: time.Hour,
+			pickAt:   time.Hour + time.Minute,
+			want:     []string{"b", "a"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			a := &Auth{ID: "a", Provider: "claude"}
+			observeAnswer(&a.Quota, "claude", weeklyResetTestHeaders(weeklyResetTestNow.Add(48*time.Hour)), weeklyResetTestNow)
+			b := &Auth{ID: "b", Provider: "claude"}
+			observeAnswer(&b.Quota, "claude", weeklyResetTestHeaders(weeklyResetTestNow.Add(tt.bReset)), weeklyResetTestNow)
+			observeAnswer(&b.Quota, "claude", tt.second, weeklyResetTestNow.Add(tt.secondAt))
+
+			selector := probedSoonestResetSelector([]*Auth{a, b})
+			at := weeklyResetTestNow.Add(tt.pickAt)
+			got := []string{selector.pick("claude:", []*Auth{a, b}, at).ID, selector.pick("claude:", []*Auth{a, b}, at).ID}
+			if !equalStrings(got, tt.want) {
+				t.Fatalf("picks = %v, want %v (a resets in 48h)", got, tt.want)
+			}
+		})
+	}
+}
