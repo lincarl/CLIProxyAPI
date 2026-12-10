@@ -2914,8 +2914,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						}
 						auth.NextRetryAfter = authOwnRetry
 						auth.Quota = QuotaState{
-							ObservedAt: savedModelAggQuota.ObservedAt,
-							Signals:    maps.Clone(savedModelAggQuota.Signals),
+							ObservedAt:       savedModelAggQuota.ObservedAt,
+							Signals:          maps.Clone(savedModelAggQuota.Signals),
+							weeklyReset:      savedModelAggQuota.weeklyReset,
+							observedIdentity: savedModelAggQuota.observedIdentity,
 						}
 					}
 					prevAuthQuotaActive := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
@@ -3049,7 +3051,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
-		if !result.SkipQuotaObservation {
+		if !result.SkipQuotaObservation && !claudeAnswerFromAnotherAccount(ctx, result.Provider, auth) {
 			observedAt := claudeQuotaHeadersObservedAt(ctx, result.Provider, now)
 			if auth.Quota.observeAnswerHeaders(result.Provider, responseHeaders, observedAt) {
 				auth.Quota.recordClaudeObservation(result.Provider, claudeAccountIdentityOf(auth))
@@ -3128,6 +3130,7 @@ func (m *Manager) updateSessionAffinity(result Result) {
 }
 
 func (m *Manager) recordExecutionResult(ctx context.Context, result Result, auth *Auth, ephemeral bool) {
+	ctx = withClaudeAttemptAccount(ctx, auth)
 	if auth != nil {
 		if result.CredentialVersion == 0 {
 			result.CredentialVersion = auth.CredentialVersion

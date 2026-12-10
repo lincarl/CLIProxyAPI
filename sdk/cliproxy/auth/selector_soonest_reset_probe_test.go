@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -398,7 +399,7 @@ func TestSoonestResetSelector_ForgetAuthReArmsProbe(t *testing.T) {
 	a := &Auth{ID: "a", Provider: "claude"}
 	b := soonestResetClaude("b", wall, soonestResetDay, "allowed")
 	assertSoonestResetPicks(t, "probe then known", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
-	selector.ForgetAuth("a")
+	selector.ForgetAuthUpTo("a", math.MaxUint64, math.MaxUint64)
 	assertSoonestResetPicks(t, "re-added credential is probed again", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
 
 	affinity := NewSessionAffinitySelector(selector)
@@ -461,7 +462,7 @@ func TestSoonestResetSelector_FullProbeRecordStopsNewProbes(t *testing.T) {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d without fresh", size, recordedFresh, maxSoonestResetProbeEntries)
 	}
 
-	selector.ForgetAuth(id(0))
+	selector.ForgetAuthUpTo(id(0), math.MaxUint64, math.MaxUint64)
 	assertSoonestResetPicks(t, "freed slot allows one probe", soonestResetPicks(selector, wall, 3, fresh, b), "fresh", "b", "b")
 	if size, recordedFresh := records(); size != maxSoonestResetProbeEntries || !recordedFresh {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d with fresh", size, recordedFresh, maxSoonestResetProbeEntries)

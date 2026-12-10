@@ -2059,7 +2059,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		var authErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
-			execCtx = m.newUpstreamAttemptContext(execCtx)
+			execCtx = withClaudeAttemptAccount(m.newUpstreamAttemptContext(execCtx), auth)
 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 			execReq := req
 			execReq.Model = upstreamModel

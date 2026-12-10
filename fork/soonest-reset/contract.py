@@ -8,9 +8,10 @@ throwaway test CA, sends every outbound connection to a local proxy, and that
 proxy answers only api.anthropic.com, from the fake upstream.
 
 Exit codes: 0 when every check passes, 1 when a check fails, 2 on a harness or
-setup error, including a timeout, a binary that is missing or exits, and a
-SIGINT, SIGTERM or SIGHUP to the harness. Each of these stops the proxy and
-writes the report, with the checks that ran before the error.
+setup error, including a timeout, a binary that is missing or exits, a SIGINT,
+SIGTERM or SIGHUP to the harness, and a failed prerequisite that leaves a check
+unevaluated. Each of these stops the proxy and writes the report, with the
+checks that ran before the error.
 """
 
 import argparse
@@ -33,6 +34,9 @@ import urllib.request
 import uuid
 
 ANTHROPIC_HOST = "api.anthropic.com"
+# The account recorded for an attempt with a credential the fake upstream does not know. The
+# credential itself is never recorded.
+UNRECOGNIZED_CREDENTIAL = "unrecognized-credential"
 HOUR = 3600
 CLIENT_KEY = "contract-client-key"
 MANAGEMENT_KEY = "contract-management-key"
@@ -201,6 +205,7 @@ class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
             account = upstream.lookup(token)
             if account is None:
                 upstream.record_unexpected("token count with an unknown credential")
+                upstream.record_call({"kind": "count", "account": UNRECOGNIZED_CREDENTIAL, "stream": False, "status": 401})
                 self.reply(401, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
                 return
             upstream.record_call({"kind": "count", "account": account["name"], "stream": False, "status": 200})
@@ -224,6 +229,7 @@ class FakeAnthropicHandler(http.server.BaseHTTPRequestHandler):
         account = upstream.lookup(token)
         if account is None:
             upstream.record_unexpected("request with an unknown credential")
+            upstream.record_call({"kind": "message", "account": UNRECOGNIZED_CREDENTIAL, "stream": stream, "status": 401})
             self.reply(401, {"Content-Type": "application/json"}, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
             return
         if account["sparse_429"]:
@@ -504,11 +510,12 @@ class Proxy:
 
 
 class Contract:
-    def __init__(self, upstream, proxy, model, results):
+    def __init__(self, upstream, proxy, model, results, unevaluated):
         self.upstream = upstream
         self.proxy = proxy
         self.model = model
         self.results = results
+        self.unevaluated_ids = unevaluated
 
     def send(self, stream, session=None):
         headers = {"Authorization": f"Bearer {CLIENT_KEY}", "anthropic-version": "2023-06-01"}
@@ -533,10 +540,23 @@ class Contract:
     def check(self, check_id, name, passed, detail):
         if any(result["id"] == check_id for result in self.results):
             raise HarnessError(f"check id {check_id} is used twice")
+        self.record(check_id, name, "pass" if passed else "fail", detail)
+
+    def unevaluated(self, check_id, name, prerequisite):
+        """Records a check that could not be evaluated because the check named prerequisite
+        failed. It does not pass, its detail starts with "not evaluated:", and the run exits 2
+        rather than 1, naming it in harness_error."""
+        if any(result["id"] == check_id for result in self.results):
+            raise HarnessError(f"check id {check_id} is used twice")
+        self.unevaluated_ids.append(check_id)
+        self.record(check_id, name, "unevaluated", f"not evaluated: the prerequisite {prerequisite} failed")
+
+    def record(self, check_id, name, outcome, detail):
         stock_failure = STOCK_FAILURES.get(check_id)
-        self.results.append({"id": check_id, "check": name, "passed": bool(passed), "detail": detail,
+        self.results.append({"id": check_id, "check": name, "passed": outcome == "pass", "detail": detail,
                              "stock_expected": "fail" if stock_failure else "pass", "stock_failure_reason": stock_failure})
-        print(f"{'PASS' if passed else 'FAIL'}  {check_id}  {name}: {detail}", flush=True)
+        label = {"pass": "PASS", "fail": "FAIL", "unevaluated": "SKIP"}[outcome]
+        print(f"{label}  {check_id}  {name}: {detail}", flush=True)
 
 
 ROUND_ROBIN = "stock releases route soonest-reset like round-robin, so the request goes to the next account in rotation, not the soonest reset"
@@ -697,12 +717,15 @@ def run_used_up_top_tier(contract, upstream, proxy):
                    "each top-tier account reports a used-up 5-hour or weekly window in a successful answer and is not cooling down",
                    ready, f"served {served(discovery)}, cooldowns {cooling}")
 
-    for name in ("a", "b", "c"):
-        upstream.update(name, enforce_used_up=True)
+    name = "with request-retry 0 and max-retry-credentials 1, new requests go to the usable lower tier while every top-tier account is used up"
+    if not ready:
+        contract.unevaluated("used-up-tier.lower-tier-takes-request", name, "used-up-tier.top-tier-used-up-not-cooling")
+        return
+    for account in ("a", "b", "c"):
+        upstream.update(account, enforce_used_up=True)
     after = [contract.send(stream) for stream in (False, True)]
-    contract.check("used-up-tier.lower-tier-takes-request",
-                   "with request-retry 0 and max-retry-credentials 1, new requests go to the usable lower tier while every top-tier account is used up",
-                   ready and all_complete(after) and served(after) == ["z", "z"],
+    contract.check("used-up-tier.lower-tier-takes-request", name,
+                   all_complete(after) and served(after) == ["z", "z"],
                    f"upstream calls {[response['accounts'] for response in after]}, client status {[response['status'] for response in after]}, "
                    "expected exactly [z] for each")
 
@@ -751,8 +774,9 @@ def main():
 
 
 def run_all(binary, workdir, upstream, results):
-    """Runs every scenario and returns 0 or 1. Raises on a harness or setup error, after
-    stopping the proxy."""
+    """Runs every scenario and returns 0 or 1. Raises on a harness or setup error, or when a
+    failed prerequisite left a check unevaluated, after stopping the proxy."""
+    unevaluated = []
     for name, _, weekly_in, five_hour_in in ACCOUNTS:
         upstream.add(name, f"sk-ant-oat01-contract-synthetic-{name}", weekly_in, five_hour_in)
 
@@ -809,7 +833,7 @@ def run_all(binary, workdir, upstream, results):
             proxy = Proxy(binary, run_dir, port, env)
             proxy.start(config_path)
             model = proxy.wait_ready()
-            contract = Contract(upstream, proxy, model, results)
+            contract = Contract(upstream, proxy, model, results, unevaluated)
             try:
                 scenario(contract, upstream, proxy, config_path)
             except Exception as err:
@@ -818,6 +842,8 @@ def run_all(binary, workdir, upstream, results):
                 raise
             proxy.stop()
             proxy = None
+        if unevaluated:
+            raise HarnessError(f"a prerequisite failed, so these checks were not evaluated: {', '.join(unevaluated)}")
         return 0 if all(result["passed"] for result in results) else 1
     finally:
         if proxy is not None:

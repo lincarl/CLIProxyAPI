@@ -37,6 +37,39 @@ func (q *QuotaState) observeAnswerHeaders(provider string, headers http.Header, 
 	return q.ObserveResponseHeadersForProvider(provider, headers, observedAt)
 }
 
+type claudeAttemptAccountKey struct{}
+
+// withClaudeAttemptAccount records in a Claude attempt's context the account its credential
+// belonged to when the attempt was made.
+func withClaudeAttemptAccount(ctx context.Context, auth *Auth) context.Context {
+	if ctx == nil || auth == nil || !isClaudeProvider(auth.Provider) {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeAttemptAccountKey{}, claudeAccountIdentityOf(auth))
+}
+
+// claudeAnswerFromAnotherAccount reports whether a Claude answer comes from an attempt made for
+// another account than auth now belongs to, such as a stream that outlived an account change.
+// Its headers describe that other account.
+func claudeAnswerFromAnotherAccount(ctx context.Context, provider string, auth *Auth) bool {
+	if ctx == nil || !isClaudeProvider(provider) {
+		return false
+	}
+	attempt, ok := ctx.Value(claudeAttemptAccountKey{}).(claudeAccountIdentity)
+	return ok && attempt.conflicts(claudeAccountIdentityOf(auth))
+}
+
+// completedWith fills the fields id lacks from other, which must be the same account.
+func (id claudeAccountIdentity) completedWith(other claudeAccountIdentity) claudeAccountIdentity {
+	if id.accountUUID == "" {
+		id.accountUUID = other.accountUUID
+	}
+	if id.email == "" {
+		id.email = other.email
+	}
+	return id
+}
+
 // claudeAccountIdentity is the account a Claude credential belonged to when it was observed.
 type claudeAccountIdentity struct {
 	accountUUID string

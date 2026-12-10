@@ -31,6 +31,7 @@ cut on v8.1.0 and replayed onto v8.1.20.
 14. `chore(fork): require one upstream attempt per steady-state request in the contract`.
 15. `docs(fork): document the v8.1.20 review fixes and remaining limits`.
 16. `chore(fork): gate the used-up top tier in the contract and identify checks`.
+17. `fix(routing): attribute Claude answers to the attempt's account and harden the gate`.
 
 Commits 2, 4, 5, 7 and 9 to 13 are fork fixes on top of the import. Commits 4,
 5 and 7 fix routing blockers that reviews of real Claude traffic found. Commit 7
@@ -73,6 +74,9 @@ the new diff, and keep the import commit equal to the PR diff.
 - The v8 session-affinity release (`DELETE /v8/management/routing/session-affinity`)
   only releases bindings. With affinity disabled it reports `"active": false`
   and leaves soonest-reset untouched.
+- Session affinity forwards a credential's removal (`InvalidateAuth`) to a
+  custom fallback selector that implements it, as PR #7206 does. soonest-reset
+  does not implement it; it drops probe records in `ForgetAuthUpTo`.
 - The signals are the passive quota headers the proxy already stores from each
   upstream response. Nothing is polled, no token is fetched or refreshed for
   this, and no auth file or priority is written.
@@ -106,17 +110,24 @@ headers that come back. Bounds:
 - Every Claude snapshot and probe records the account it came from (account
   UUID or email). When the credential belongs to another account, its stored
   headers and retained reset are ignored and it gets one probe like a new
-  credential.
+  credential. An answer counts for the account its attempt was made for, so the
+  headers of a stream or request that was in flight while the credential
+  changed account are not recorded for the new account. A credential-wide
+  failure keeps the account of the headers it keeps. When a credential later
+  reports an account detail its probe record lacks, such as the account UUID,
+  the record learns it, so a replacement that keeps the email is still
+  recognized.
 - When a known weekly reset passes, the credential is probed once more for that
   rollover. Rollovers less than half a window apart (3.5 days for Claude) count
   as one.
 - A credential still unknown after its probe ranks after every credential with
   a known reset and before used-up ones. Equal ranks take turns.
 - The probe record holds at most 4096 credentials and evicts nothing. Past the
-  cap, new credentials are not probed and rank as unknown. Removing or
-  disabling a credential drops its record, so it is probed again when it
-  returns. A hot reload that builds a new selector, such as a change of the
-  session-affinity settings, starts with an empty record.
+  cap, new credentials are not probed and rank as unknown. Removing a
+  credential, also through a config reload, drops its record, so it is probed
+  again when it returns. Disabling it or changing its weight does not. A hot
+  reload that builds a new selector, such as a change of the session-affinity
+  settings, starts with an empty record.
 - Cooldowns apply before ranking, so a probe never goes to a cooling credential.
 
 ### Scope taken from the PR
@@ -143,18 +154,25 @@ python3 -I fork/soonest-reset/contract.py \
 
 Exit code 0 means every check passed, 1 means a check failed and 2 means a
 harness or setup error. Exit 2 covers a missing binary, a proxy that exits, a
-timeout and a SIGINT, SIGTERM or SIGHUP to the harness. In each case the harness
-stops the proxy and writes the report, with a `harness_error` field and the
-checks that ran before the error. A request counts as served by one account only
-when it made exactly one upstream attempt, so an extra attempt fails the steady
-state checks. Failover checks compare the exact attempts.
+timeout, a SIGINT, SIGTERM or SIGHUP to the harness, and a failed prerequisite.
+In each case the harness stops the proxy and writes the report, with a
+`harness_error` field and the checks that ran before the error. Exit 1 therefore
+always means a check was evaluated and failed. A request counts as served by one
+account only when it made exactly one upstream attempt, so an extra attempt
+fails the steady state checks. An attempt the fake upstream rejects for an
+unknown credential counts too, recorded as `unrecognized-credential` without the
+credential value. Failover checks compare the exact attempts.
 
 Each check in the report has a stable `id`, the run name and a short name, such
 as `plain.earliest-weekly-reset`. Its `check` text is the name earlier reports
 used. `stock_expected` says whether a release without the patch is expected to
 `pass` or `fail` it, and `stock_failure_reason` says why for each expected
 failure. A stock failure of a check whose `stock_expected` is `pass` means a
-broken build or harness, not missing support.
+broken build or harness, not missing support. A check whose prerequisite check
+failed is not evaluated: it is not passed, its `detail` starts with
+`not evaluated:`, `harness_error` names it, and the run exits 2. The report keeps
+the same fields as before. Today only `used-up-tier.lower-tier-takes-request` has
+a prerequisite, `used-up-tier.top-tier-used-up-not-cooling`.
 
 The binary runs with a minimal environment, a `HOME` inside the work folder, no
 `.env`, and `SSL_CERT_FILE` pointing at a throwaway test CA. All outbound traffic
@@ -259,7 +277,9 @@ It stops at the first failure:
 4. It checks gofmt, builds, and runs `go test ./...` (`--quick` tests only the
    changed packages). Exit 4 means a failure.
 5. It runs the contract on the patched build. Exit 5 means a failed check and
-   exit 6 a harness error.
+   exit 6 a harness error or failed prerequisite. On the stock build too, a
+   contract exit 2 stops the replay with exit 6 and is never read as missing
+   support.
 
 Exit 0 leaves a local branch ready for review and the binary under
 `dev-temp/replay/<tag>-<time>/`. The next week, pass the new branch as the

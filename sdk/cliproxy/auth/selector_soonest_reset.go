@@ -52,7 +52,7 @@ type SoonestResetSelector struct {
 }
 
 // maxSoonestResetProbeEntries bounds the probe record. Records of removed credentials are
-// dropped through ForgetAuth; the bound only guards against unbounded growth. At the
+// dropped through ForgetAuthUpTo; the bound only guards against unbounded growth. At the
 // bound, credentials without a record are no longer probed: they rank as probed with an
 // unknown weekly reset until an answer reports their reset. Recorded credentials keep their
 // one probe per rollover, and nothing is evicted, so no credential is probed twice.
@@ -71,10 +71,14 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 	return s.pickReserving(rotationKey(provider, model), available, now, !quotaObservationSkipped(ctx)), nil
 }
 
-// ForgetAuth forgets the probe record of a removed or disabled credential. The rotation needs
-// no cleanup: it resumes after the ID picked last whether or not that credential remains.
-func (s *SoonestResetSelector) ForgetAuth(authID string) {
-	if s == nil {
+// ForgetAuthUpTo forgets the probe record of a removed credential. The Manager also calls it,
+// with the credential's current generation as maxGen, when an update disables a credential,
+// sets its weight to zero or moves it to another executor. soonest-reset ignores weight, and a
+// re-enabled credential keeps its spent probe, so only a removal, which forgets every
+// generation, drops the record. The rotation needs no cleanup: it resumes after the ID picked
+// last whether or not that credential remains.
+func (s *SoonestResetSelector) ForgetAuthUpTo(authID string, _ uint64, maxGen uint64) {
+	if s == nil || maxGen != math.MaxUint64 {
 		return
 	}
 	s.mu.Lock()
@@ -117,6 +121,9 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 		}
 		record, hasRecord := s.probes[candidate.ID]
 		otherAccount := hasRecord && s.probedAccounts[candidate.ID].conflicts(accounts[i])
+		if hasRecord && !otherAccount {
+			s.completeProbedAccountLocked(candidate.ID, accounts[i])
+		}
 		// A full record cannot take a new credential, so one without a record is not probed.
 		probed := !otherAccount && (soonestResetProbed(record, hasRecord, windows[i].rolledOver) || (!hasRecord && full))
 		ranks[i] = windows[i].rank(probed)
@@ -142,6 +149,21 @@ func (s *SoonestResetSelector) pickReserving(key string, auths []*Auth, now time
 		s.reserveProbeLocked(auths[picked].ID, windows[picked].rolledOver, accounts[picked])
 	}
 	return auths[picked]
+}
+
+// completeProbedAccountLocked adds to the account a probe was spent on the fields it now has,
+// such as an account UUID learned after the probe, so that a later replacement that keeps the
+// email is still recognized. Must be called with s.mu held.
+func (s *SoonestResetSelector) completeProbedAccountLocked(authID string, account claudeAccountIdentity) {
+	known := s.probedAccounts[authID]
+	completed := known.completedWith(account)
+	if completed == known {
+		return
+	}
+	if s.probedAccounts == nil {
+		s.probedAccounts = make(map[string]claudeAccountIdentity)
+	}
+	s.probedAccounts[authID] = completed
 }
 
 // reserveProbeLocked spends a credential's probe for account. The next pick ranks it by what
