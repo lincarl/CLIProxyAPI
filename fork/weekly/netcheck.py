@@ -32,6 +32,14 @@ def read(path):
         return handle.read()
 
 
+def ipv6_supported():
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).close()
+        return True
+    except OSError:
+        return False
+
+
 def interface_ipv4(name):
     """The IPv4 address of interface name, or None when it has none or cannot be read."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -133,17 +141,17 @@ def probe_target(route, local):
     return next((to_address(h) for h in hosts if to_address(h) not in local), None)
 
 
-def observe(read=read, address_of=interface_ipv4, connect=connect, resolves=resolves):
+def observe(read=read, address_of=interface_ipv4, connect=connect, resolves=resolves, has_ipv6=ipv6_supported):
     """What the container sees of its network. The arguments exist so tests can stand in for
     the files, interfaces and network."""
-    errors, texts = [], {}
+    errors = []
 
     def text(path, optional=False):
         try:
             return read(path)
         except FileNotFoundError:
-            # Without IPv6 in the kernel these files do not exist, which leaves nothing to report.
-            if optional:
+            # A kernel without IPv6 has no IPv6 files; only then does a missing file mean no IPv6.
+            if optional and not has_ipv6():
                 return ""
             errors.append(f"cannot read {path}")
         except OSError as err:

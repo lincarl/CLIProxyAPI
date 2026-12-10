@@ -9,11 +9,14 @@ deploys. fork/weekly/README.md lists the statuses and exit codes.
 """
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import gzip
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -59,8 +62,9 @@ def tunnel_request_log(level, status, query):
 
 # Upstream tests reproduced as intermittent on unchanged official v8.1.20. When every failure
 # of a go test run is one of these, the suite runs once more in full; README.md gives the
-# evidence. An entry applies only in the listed lanes and only while the listed files keep
-# the blobs it was reproduced with. A failing entry may print only Go status lines, its exact
+# evidence. An entry applies only in the listed lanes, only while the listed files keep the
+# blobs it was reproduced with and, when it lists commits, only at those commits. A failing
+# entry may print only Go status lines, its exact
 # line and, in its own output or its package's, the listed server log lines.
 KNOWN_FLAKES = (
     {"package": GO_MODULE + "/internal/api", "test": "TestServerWebsocketTunnel_EndToEndAndTenantIsolation",
@@ -73,13 +77,15 @@ KNOWN_FLAKES = (
      "lanes": ("stock", "patched"),
      "sources": {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
                  "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420"}},
-    # Stock only: the patch changes how the conductor records results, which is what this
-    # test waits for, so a patched failure here may be a regression and gets no repeat.
+    # Stock only, and only at the commit it was reproduced on: the patch, or a later upstream
+    # change, can alter how the conductor records the result this test waits for, so a
+    # failure there may be a regression and gets no repeat.
     {"package": GO_MODULE + "/internal/runtime/executor",
      "test": "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end",
      "line": "aistudio_executor_test.go:804: timed out waiting for conductor result",
      "logs": (),
      "lanes": ("stock",),
+     "commits": ("8aaf875c8dddf577d47f57b01206bdffa255ddbb",),
      "sources": {"internal/runtime/executor/aistudio_executor_test.go": "5334a6e2b0d922698033eceb723e26f5f0b4631b",
                  "internal/runtime/executor/gemini_executor_test.go": "421864fbb6f0273931f22372052a9ea7c203b995"}},
 )
@@ -91,7 +97,7 @@ GO_PACKAGE_FAIL_RE = re.compile(r"FAIL(?:\t(\S+)\t[0-9.]+s)?")
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
 TIMEOUTS = {"git": 120, "fetch": 900, "lane": 3 * 3600, "image": 1800, "docker": 300, "save": 1800,
-            "tests": 3600 + 600, "probe": 300}
+            "tests": 3600 + 600}
 # The Docker client talks only to the local daemon, with an empty client configuration: no
 # registry credentials, proxies, contexts or Buildx builders from the caller's setup.
 DOCKER_HOST = "unix:///var/run/docker.sock"
@@ -100,6 +106,11 @@ DOCKER_HOST = "unix:///var/run/docker.sock"
 # isolated gateway and the network check inside the test container finds no way out.
 TEST_NETWORK = "cliproxyapi-weekly-tests"
 TEST_USER = "10001:10001"
+# lane.sh exits with this code, without running go test, when netcheck.py finds a way out.
+NETCHECK_FAILED = 97
+# One builder run at a time may use the test network; this lock, in a private folder of the
+# user running the builder, enforces that across all output folders.
+LOCK_DIR = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".cache", "cliproxyapi-weekly")
 # Upper bounds for files the lanes export, so a hostile or broken lane cannot exhaust memory.
 READ_LIMITS = {"exit": 64, "hashes": 1024, "log": 64 << 20, "go-test.log": 1 << 30, "contract.json": 16 << 20,
                "binary": 512 << 20}
@@ -324,14 +335,15 @@ def go_package_fail(line, package):
     return bool(match) and match.group(1) in (None, package)
 
 
-def known_flakes_only(log_text, code, lane, sources):
+def known_flakes_only(log_text, code, lane, commit, sources):
     """Return (flaky test names, None) when a `go test -json` log shows a complete run in which
-    every failure is a KNOWN_FLAKES failure that applies to this lane and to the source blobs in
-    sources ({path: blob}), else (None, reason)."""
+    every failure is a KNOWN_FLAKES failure that applies to this lane, the commit it tested and
+    the source blobs in sources ({path: blob}), else (None, reason)."""
     if code != 1:
         return None, f"go test {describe(code)}"
     flakes = {(f["package"], f["test"]): f for f in KNOWN_FLAKES
-              if lane in f["lanes"] and all(sources.get(p) == blob for p, blob in f["sources"].items())}
+              if lane in f["lanes"] and commit in f.get("commits", (commit,))
+              and all(sources.get(p) == blob for p, blob in f["sources"].items())}
     tests, packages, outputs = {}, {}, {}
     for number, line in enumerate(log_text.splitlines(), 1):
         if not line.strip():
@@ -400,7 +412,8 @@ def known_flakes_only(log_text, code, lane, sources):
 def go_test_problem(lane):
     if lane["go_test"] == 0:
         return None
-    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"], lane["name"], lane["flake_sources"])
+    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"], lane["name"], lane["commit"],
+                                       lane["flake_sources"])
     if flakes is None:
         return f"go test ./... {describe(lane['go_test'])}: {reason}"
     if lane["go_test_retry"] != 0:
@@ -842,6 +855,8 @@ class Builder:
         patched = self.lane("patched", candidate)
         patched_checks = check_patched(patched, stock, stock_checks)
         binary = check_binary(patched["path"], "checked/tested/CLIProxyAPI", candidate)
+        if hashlib.sha256(binary).hexdigest() != patched["sealed"]["CLIProxyAPI"]:
+            raise Stop("error", "the patched binary changed after the contract ran it; nothing was packaged")
 
         self.stage = "package"
         receipt = self.package(candidate, replayed, binary, config_example, stock_checks, patched_checks,
@@ -922,7 +937,8 @@ class Builder:
         try:
             self.go_test(image, lane, "go-test")
             if lane["go_test"]:
-                lane["flakes"] = known_flakes_only(lane["go_test_log"], lane["go_test"], name, lane["flake_sources"])[0]
+                lane["flakes"] = known_flakes_only(lane["go_test_log"], lane["go_test"], name, commit,
+                                                   lane["flake_sources"])[0]
             if lane["flakes"]:
                 print(f"== {name} lane: go test failed only with known upstream flakes {lane['flakes']}; "
                       "running the full suite once more", flush=True)
@@ -955,42 +971,36 @@ class Builder:
         if problems:
             raise Stop("error", f"the go test network {TEST_NETWORK} is not proven isolated: {'; '.join(problems)}")
 
-    def test_container(self, image, label, command, timeout, output):
-        """Run command in a new container from image on the test network, with stdout and stderr
-        in the new file output, then remove the container, so that it has left the network before
-        the next check. Returns the exit code."""
+    def go_test(self, image, lane, label):
+        """Run netcheck.py and then, only if it passes, go test in one new container from image on
+        the test network, and remove the container afterwards. Writes the check's report to
+        <label>-netcheck.json, the tests' output to <label>.log and the exit code to <label>.exit."""
+        self.check_test_network()
         name = f"cliproxyapi-weekly-{label}-{os.urandom(4).hex()}"
         cmd = ["docker", "run", "--name", name, "--pull", "never", "--network", TEST_NETWORK, "--user", TEST_USER,
-               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", image, *command]
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", image,
+               "/bin/sh", "/tools/lane.sh", "go-test"]
+        report = label + "-netcheck.json"
         try:
-            with open(output, "xb") as handle:
-                return subprocess.run(cmd, cwd=self.scratch, env=self.docker_env(), stdin=subprocess.DEVNULL,
-                                      stdout=handle, stderr=subprocess.STDOUT, timeout=timeout).returncode
+            with open(os.path.join(lane["path"], label + ".log"), "xb") as out, \
+                    open(os.path.join(lane["path"], report), "xb") as err:
+                code = subprocess.run(cmd, cwd=self.scratch, env=self.docker_env(), stdin=subprocess.DEVNULL,
+                                      stdout=out, stderr=err, timeout=TIMEOUTS["tests"]).returncode
         except subprocess.TimeoutExpired:
-            raise Stop("error", f"{label} in container {name} ran longer than {timeout}s and was stopped")
+            raise Stop("error", f"{label} in container {name} ran longer than {TIMEOUTS['tests']}s and was stopped")
         except OSError as err:
             raise Stop("error", f"cannot run docker: {err}")
         finally:
             self.docker("rm", "--force", name)
-
-    def go_test(self, image, lane, label):
-        """Run go test once in a fresh container on the test network, after checking that network
-        from inside the same kind of container. Writes <label>.log and <label>.exit into the lane."""
-        self.check_test_network()
-        probe = os.path.join(lane["path"], label + "-netcheck.json")
-        code = self.test_container(image, label + "-netcheck", ["python3", "-I", "/tools/netcheck.py"], TIMEOUTS["probe"], probe)
         try:
-            result = json.loads(read_regular(lane["path"], label + "-netcheck.json", READ_LIMITS["log"]) or b"")
+            result = json.loads(read_regular(lane["path"], report, READ_LIMITS["log"]) or b"")
         except ValueError:
             result = None
-        if code != 0 or not isinstance(result, dict) or result.get("isolated") is not True:
+        if code == NETCHECK_FAILED or not isinstance(result, dict) or result.get("isolated") is not True:
             problems = result.get("problems") if isinstance(result, dict) else None
             raise Stop("error", f"the go test container is not proven isolated on {TEST_NETWORK}: "
-                       f"{clip(repr(problems)) if problems else describe(code)}; see {probe}")
+                       f"{clip(repr(problems)) if problems else describe(code)}; see {os.path.join(lane['path'], report)}")
         lane["probes"].append({"network": TEST_NETWORK, "isolated": True})
-
-        command = ["timeout", "--kill-after=30", "3600", "go", "test", "-json", "-count=1", "./..."]
-        code = self.test_container(image, label, command, TIMEOUTS["tests"], os.path.join(lane["path"], label + ".log"))
         with open(os.path.join(lane["path"], label + ".exit"), "x") as handle:
             handle.write(f"{code}\n")
         if label == "go-test":
@@ -1129,11 +1139,37 @@ class Builder:
         receipt_partial = os.path.join(self.scratch, "receipt.json")
         with open(receipt_partial, "x") as handle:
             json.dump(receipt, handle, indent=2)
-        for source, target in ((partial, os.path.join(self.out, name)), (receipt_partial, os.path.join(self.out, "receipt.json"))):
+        archive, receipt_path = os.path.join(self.out, name), os.path.join(self.out, "receipt.json")
+        for target in (archive, receipt_path):
             if os.path.lexists(target):
                 raise Stop("error", f"{target} already exists")
-            os.rename(source, target)
+        os.rename(partial, archive)
+        try:
+            os.rename(receipt_partial, receipt_path)
+        except BaseException:
+            # Without its receipt the archive must not look like a candidate; remove only the one this run published.
+            os.remove(archive)
+            raise
         return receipt
+
+
+@contextlib.contextmanager
+def test_network_lock():
+    """Hold the lock that gives this run the test network. Raises Stop when another run holds it."""
+    os.makedirs(LOCK_DIR, mode=0o700, exist_ok=True)
+    info = os.lstat(LOCK_DIR)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise Stop("error", f"{LOCK_DIR} must be a folder of this user with mode 0700")
+    fd = os.open(os.path.join(LOCK_DIR, "test-network.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("error", f"another builder run holds {LOCK_DIR}/test-network.lock and the test network; "
+                       "run again when it has finished")
+        yield
+    finally:
+        os.close(fd)
 
 
 class Interrupted(Exception):
@@ -1154,7 +1190,8 @@ def main(argv=None):
     previous = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
         os.makedirs(builder.logs)
-        status, reason, details = builder.build()
+        with test_network_lock():
+            status, reason, details = builder.build()
     except Stop as stop:
         status, reason, details = stop.status, stop.reason, stop.details
     except (Exception, KeyboardInterrupt) as err:

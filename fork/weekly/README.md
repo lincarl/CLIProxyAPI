@@ -45,9 +45,12 @@ to this network, and do not enable IPv6 on it.
 
 The builder refuses to run `go test` unless `docker network inspect` shows
 this network as an internal bridge network with the isolated IPv4 gateway mode
-and no containers attached. Before each `go test` run it also runs
-`netcheck.py` in a container on the network, with the same image and options
-as the tests. That check must find an IPv4 network on a non-loopback interface
+and no containers attached. Each `go test` run happens in a new container on
+the network, in which `lane.sh` first runs `netcheck.py` and starts `go test`
+only when that check passes. The check's report goes to
+`<lane>/go-test-netcheck.json` and the tests' output to `<lane>/go-test.log`.
+When the check fails, `lane.sh` exits 97 and no test code runs. The check must
+find an IPv4 network on a non-loopback interface
 and no route through a gateway, no IPv6 address, no DNS answer for a public
 name, no TCP connection to public addresses and no other host in the neighbor
 table. It also connects to the first address of the network that is not the
@@ -56,7 +59,13 @@ accepts or refuses the connection. With the isolated gateway mode Docker gives
 the only container the network's first address, so the check reads the
 container's own address and skips it. A file under `/proc` that it cannot read
 or parse, or an interface whose address it cannot read, also fails the check.
-When any of this fails, the run stops with `error` and runs no tests.
+The IPv6 files may be missing only when the kernel refuses IPv6 sockets. When
+any of this fails, the run stops with `error` and runs no tests.
+
+Only one builder run at a time uses the test network. A run holds the lock
+file `~/.cache/cliproxyapi-weekly/test-network.lock`, in the home folder of the
+user running the builder, from start to end. A second run started meanwhile
+stops right away with `error` and touches nothing.
 
 ## Usage
 
@@ -130,7 +139,9 @@ It stops at the first failure.
 
 In both lanes the builder stops with `error` unless the exported binary, the
 hashes recorded before the contract ran and the hashes after it all agree, and
-the sealed contract is the one read from the patch tip.
+the sealed contract is the one read from the patch tip. Before packaging it
+hashes the exact bytes it packages again and stops if they no longer match the
+sealed hash.
 
 The builder reads the contract, the upstream `Dockerfile` and the packaged
 `config.example.yaml` straight from Git and refuses them when they are not
@@ -198,8 +209,10 @@ check IDs, names and expected outcomes as on stock.
   and after-contract hashes, the contract report hash, the test network
   check, the known flakes that earned a repeat and the repeat's exit code and
   log hash. The archive and the receipt get their names only after every
-  check passed, so a failed run leaves neither. A run that fails after
-  loading the image removes its unique tag again.
+  check passed, so a failed run leaves neither. If the receipt cannot get its
+  name after the archive did, the builder deletes that archive again and keeps
+  the logs. A run that fails after loading the image removes its unique tag
+  again.
 - `cliproxyapi-<tag>-soonest-reset-<commit>.tar.gz` (candidate only), a
   gzipped `docker save` archive. Load it with `docker load -i`.
 - `candidate.bundle` (candidate only), a Git bundle of the candidate branch
@@ -256,13 +269,14 @@ intermittently on unchanged official v8.1.20, each with the exact failure line
 it showed. When a lane's `go test` exits 1 and every failed test is one of
 them, the builder runs `go test -json ./...` once more in full in a new
 container from the same test image, after checking the test network again.
-The lane passes only if that repeat passes. The binary and contract result stay those of the first run, and the
-first run's log is kept.
+The lane passes only if that repeat passes. The binary and contract result
+stay those of the first run, and the first run's log is kept.
 
 An entry applies only in the lanes it lists and only while the files it lists
 still have the Git blobs it was reproduced with. A change to the test or to
 the code it exercises turns the entry off until someone reproduces the flake
-again on the new code.
+again on the new code. An entry that lists commits applies only at those
+commits.
 
 There is no repeat unless the `go test -json` log is complete and consistent.
 Every event must be a Go test event, every test that started and every
@@ -279,7 +293,7 @@ repeat. Tests are never skipped.
 | Package | Test | Lanes | Failure | Repeats on v8.1.20 |
 | --- | --- | --- | --- | --- |
 | `internal/api` | `TestServerWebsocketTunnel_EndToEndAndTenantIsolation` | stock, patched | `server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}` | 16 of 300 and 4 of 200 failed |
-| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | stock | `aistudio_executor_test.go:804: timed out waiting for conductor result` | 12 of 100 and 9 of 100 failed |
+| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | stock, at v8.1.20 (`8aaf875c8dddf577d47f57b01206bdffa255ddbb`) only | `aistudio_executor_test.go:804: timed out waiting for conductor result` | 12 of 100 and 9 of 100 failed |
 
 The tunnel test dials two servers and then a client, and expects the
 client's first snapshot to list `srv-a1`. The hub registers a peer only after
@@ -290,7 +304,9 @@ test makes, so the entry allows exactly those five lines. The AIStudio test
 waits at most 3 seconds for the conductor result
 (`assertMalformedFunctionCallConductorResultUncooled`), which a loaded machine
 can miss. It gets no repeat in the patched lane, because the patch changes how
-the conductor records the result that the test waits for.
+the conductor records the result that the test waits for, and none on later
+releases, because its listed files are tests and a change to the conductor
+code would not turn it off.
 
 Add a test to the list only after reproducing it on an unchanged official
 release, with its exact line, any log lines its failures carry and the blobs
