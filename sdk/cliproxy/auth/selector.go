@@ -3268,6 +3268,12 @@ func sessionAffinityCandidateIDs(sessionID string) []string {
 // Called when an auth becomes rate-limited or unavailable.
 func (s *SessionAffinitySelector) InvalidateAuth(authID string) {
 	_ = s.InvalidateAuthCount(authID)
+	if s == nil {
+		return
+	}
+	if invalidator, ok := s.fallback.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
+		invalidator.InvalidateAuth(authID)
+	}
 }
 
 // InvalidateAuthCount removes all session bindings for authID across both the

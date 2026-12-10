@@ -34,7 +34,7 @@ Exit codes:
   3   cherry-pick conflict
   4   gofmt, build or test failure
   5   patched build fails the contract
-  6   contract harness error
+  6   contract harness error or failed prerequisite (contract exit 2); not a feature result
 EOF
 }
 
@@ -136,7 +136,7 @@ run_contract "$out/stock-cli-proxy-api" stock || stock_code=$?
 case "$stock_code" in
   0) echo "RETIRE: stock $onto passes the soonest-reset contract, so the patch is no longer needed. Nothing was replayed."; exit 10 ;;
   1) echo "stock $onto fails the contract, so the patch is still needed" ;;
-  *) fail 6 "contract harness error on stock $onto (exit $stock_code), see $out" ;;
+  *) fail 6 "contract harness error or failed prerequisite on stock $onto (exit $stock_code), so it shows neither support nor its absence; see $out" ;;
 esac
 
 echo "== 3. cherry-pick onto $onto as $branch"
@@ -175,7 +175,7 @@ run_contract "$out/patched-cli-proxy-api" patched || patched_code=$?
 case "$patched_code" in
   0) ;;
   1) fail 5 "patched build fails the contract, see $out/contract-patched.json" ;;
-  *) fail 6 "contract harness error on the patched build (exit $patched_code), see $out" ;;
+  *) fail 6 "contract harness error or failed prerequisite on the patched build (exit $patched_code); see $out" ;;
 esac
 
 echo "== candidate ready, nothing was pushed or published"
