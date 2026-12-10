@@ -57,12 +57,13 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 // ClearObservationSignals removes only passive observation data. It leaves
 // cooldown and scheduler state untouched.
 func (q *QuotaState) ClearObservationSignals() bool {
-	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero() && q.weeklyReset == (retainedWeeklyReset{})) {
+	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero() && q.weeklyReset == (retainedWeeklyReset{}) && q.observedIdentity == (claudeAccountIdentity{})) {
 		return false
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
 	q.weeklyReset = retainedWeeklyReset{}
+	q.observedIdentity = claudeAccountIdentity{}
 	return true
 }
 
@@ -255,5 +256,6 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	}
 	target.ObservedAt = source.ObservedAt
 	target.Signals = source.Clone().Signals
+	target.observedIdentity = source.observedIdentity
 	return target
 }

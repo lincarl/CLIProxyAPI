@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"maps"
-	"strings"
 )
 
 type quotaObservationSkippedKey struct{}
@@ -26,17 +25,23 @@ func quotaObservationSkipped(ctx context.Context) bool {
 }
 
 // soonestResetRankingSignals returns the quota signals to rank candidate by. A Claude
-// snapshot that a later answer replaced without a weekly reset, such as a 429 carrying only
-// Retry-After, is ranked by the weekly reset retained from the last answer that reported
-// one, unless that answer came from another account. A retained reset that has passed is a
-// rollover like any other.
+// snapshot that another account answered is not used at all. A Claude snapshot that a later
+// answer replaced without a weekly reset, such as a 429 carrying only Retry-After, is ranked
+// by the weekly reset retained from the last answer that reported one, unless that answer
+// came from another account. A retained reset that has passed is a rollover like any other.
 func soonestResetRankingSignals(candidate *Auth) map[string]string {
 	signals := candidate.Quota.Signals
+	if !isClaudeProvider(candidate.Provider) {
+		return signals
+	}
+	identity := claudeAccountIdentityOf(candidate)
+	if candidate.Quota.observedIdentity.conflicts(identity) {
+		return nil
+	}
 	retained := candidate.Quota.weeklyReset
 	if retained.value == "" || len(signals) == 0 || candidate.Quota.ObservedAt.IsZero() ||
-		!strings.EqualFold(strings.TrimSpace(candidate.Provider), "claude") ||
 		quotaSignalValue(signals, claudeWeeklyResetSignal) != "" ||
-		retained.identity.conflicts(claudeAccountIdentityOf(candidate)) {
+		retained.identity.conflicts(identity) {
 		return signals
 	}
 	merged := maps.Clone(signals)

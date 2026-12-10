@@ -33,7 +33,8 @@ func soonestResetWeeklyHeaders(weeklyReset time.Time) http.Header {
 
 // soonestResetFixture is a soonest-reset Manager with Claude credentials a, b and c behind
 // a fake upstream. Every answer, token counts included, reports the credential's weekly
-// reset; a credential set to sparse answers 429 with only Retry-After.
+// reset; a credential set to sparse answers 429 with only Retry-After, and one set to quiet
+// answers without quota headers.
 type soonestResetFixture struct {
 	manager *Manager
 	prefix  string
@@ -42,6 +43,7 @@ type soonestResetFixture struct {
 	mu       sync.Mutex
 	weekly   map[string]time.Time
 	sparse   map[string]bool
+	quiet    map[string]bool
 	attempts []string
 }
 
@@ -64,6 +66,7 @@ func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *so
 			"c": now.Add(48 * time.Hour),
 		},
 		sparse: map[string]bool{},
+		quiet:  map[string]bool{},
 	}
 	f.manager.SetRetryConfig(0, 0, 0)
 	answer := func(ctx context.Context, auth *Auth) (string, error) {
@@ -73,6 +76,9 @@ func newSoonestResetFixture(t *testing.T, name string, sessionAffinity bool) *so
 		if f.sparse[account] {
 			internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"3600"}})
 			return "", soonestResetSparseLimitError{retryAfter: time.Hour}
+		}
+		if f.quiet[account] {
+			return account, nil
 		}
 		internallogging.SetResponseHeaders(ctx, soonestResetWeeklyHeaders(f.weekly[account]))
 		return account, nil
@@ -260,14 +266,38 @@ func TestManagerSoonestResetForgetsWeeklyResetOfAnotherAccount(t *testing.T) {
 		t.Fatalf("ResetQuota(b) error = %v", errReset)
 	}
 
-	// The credential now belongs to another account, which never reported a weekly reset.
-	relogged, _ := f.manager.GetByID(idB)
-	relogged.Metadata["email"] = "another-account@example.invalid"
-	if _, errUpdate := f.manager.Update(context.Background(), relogged); errUpdate != nil {
-		t.Fatalf("Update(b) error = %v", errUpdate)
+	// The credential now belongs to another account, whose weekly window resets in 60h.
+	f.set("b", false, 60*time.Hour)
+	f.switchAccount(t, "b")
+	if got := f.served(t, 2); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("after b changed account served %v, want [b c]: the new account gets one probe, then ranks by its own 60h reset", got)
 	}
-	if got := f.servedIn(t, ""); got != "c" {
-		t.Fatalf("after b changed account served %q, want c: the old account's reset must not rank b", got)
+}
+
+func TestManagerSoonestResetNewAccountDoesNotInheritSnapshot(t *testing.T) {
+	f := newSoonestResetFixture(t, "identity-snapshot", false)
+	if got := f.served(t, 4); !slices.Equal(got, []string{"a", "b", "c", "b"}) {
+		t.Fatalf("discovery then steady state served %v, want [a b c b]", got)
+	}
+
+	// b's complete snapshot (24h, the earliest) came from its first account. The new account
+	// answers without quota headers, so nothing replaces that snapshot.
+	f.mu.Lock()
+	f.quiet["b"] = true
+	f.mu.Unlock()
+	f.switchAccount(t, "b")
+	if got := f.served(t, 3); !slices.Equal(got, []string{"b", "c", "c"}) {
+		t.Fatalf("after b changed account served %v, want [b c c]: one probe of the new account, then c (48h) and not b by the old account's 24h reset", got)
+	}
+}
+
+// switchAccount makes the credential of account belong to another account under the same ID.
+func (f *soonestResetFixture) switchAccount(t *testing.T, account string) {
+	t.Helper()
+	relogged, _ := f.manager.GetByID(f.prefix + account)
+	relogged.Metadata["email"] = "another-" + account + "@example.invalid"
+	if _, errUpdate := f.manager.Update(context.Background(), relogged); errUpdate != nil {
+		t.Fatalf("Update(%s) error = %v", account, errUpdate)
 	}
 }
 

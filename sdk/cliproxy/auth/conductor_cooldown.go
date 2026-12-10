@@ -3052,7 +3052,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if !result.SkipQuotaObservation {
 			observedAt := claudeQuotaHeadersObservedAt(ctx, result.Provider, now)
 			if auth.Quota.observeAnswerHeaders(result.Provider, responseHeaders, observedAt) {
-				auth.Quota.retainClaudeWeeklyReset(result.Provider, claudeAccountIdentityOf(auth))
+				auth.Quota.recordClaudeObservation(result.Provider, claudeAccountIdentityOf(auth))
 			}
 			if modelState != nil {
 				modelState.Quota.observeAnswerHeaders(result.Provider, responseHeaders, observedAt)

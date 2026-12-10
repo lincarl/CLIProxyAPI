@@ -66,10 +66,15 @@ type retainedWeeklyReset struct {
 	identity   claudeAccountIdentity
 }
 
-// retainClaudeWeeklyReset records the weekly reset of the snapshot just accepted. An answer
-// without a parseable weekly reset leaves the retained one, and its age, unchanged.
-func (q *QuotaState) retainClaudeWeeklyReset(provider string, identity claudeAccountIdentity) {
-	if q == nil || !strings.EqualFold(strings.TrimSpace(provider), "claude") || q.ObservedAt.Before(q.weeklyReset.observedAt) {
+// recordClaudeObservation records the account the Claude snapshot just accepted came from,
+// and its weekly reset. An answer without a parseable weekly reset leaves the retained one,
+// and its age, unchanged.
+func (q *QuotaState) recordClaudeObservation(provider string, identity claudeAccountIdentity) {
+	if q == nil || !isClaudeProvider(provider) {
+		return
+	}
+	q.observedIdentity = identity
+	if q.ObservedAt.Before(q.weeklyReset.observedAt) {
 		return
 	}
 	raw := quotaSignalValue(q.Signals, claudeWeeklyResetSignal)

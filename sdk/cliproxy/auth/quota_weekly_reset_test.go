@@ -20,7 +20,7 @@ func weeklyResetTestHeaders(reset time.Time) http.Header {
 // observeAnswer accepts an upstream answer the way MarkResult does.
 func observeAnswer(q *QuotaState, provider string, headers http.Header, at time.Time) {
 	if q.ObserveResponseHeadersForProvider(provider, headers, at) {
-		q.retainClaudeWeeklyReset(provider, claudeAccountIdentity{email: "a@example.invalid"})
+		q.recordClaudeObservation(provider, claudeAccountIdentity{email: "a@example.invalid"})
 	}
 }
 
@@ -87,5 +87,45 @@ func TestSoonestResetSelector_PassedRetainedResetGetsOneRolloverProbe(t *testing
 	got := []string{selector.pick("claude:", []*Auth{a, b}, later).ID, selector.pick("claude:", []*Auth{a, b}, later).ID}
 	if got[0] != "b" || got[1] != "a" {
 		t.Fatalf("after b's retained reset passed, picks = %v, want [b a]", got)
+	}
+}
+
+func TestSoonestResetSelector_NewAccountIsNotRankedUsedUp(t *testing.T) {
+	t.Parallel()
+
+	a := &Auth{ID: "a", Provider: "claude", Metadata: map[string]any{"email": "a@example.invalid"}}
+	observeAnswer(&a.Quota, "claude", weeklyResetTestHeaders(weeklyResetTestNow.Add(48*time.Hour)), weeklyResetTestNow)
+
+	// b's first account used up its weekly window, then the credential changed account.
+	b := &Auth{ID: "b", Provider: "claude", Metadata: map[string]any{"email": "b-first@example.invalid"}}
+	usedUp := weeklyResetTestHeaders(weeklyResetTestNow.Add(24 * time.Hour))
+	usedUp.Set("Anthropic-Ratelimit-Unified-7d-Status", "rejected")
+	if b.Quota.observeAnswerHeaders("claude", usedUp, weeklyResetTestNow) {
+		b.Quota.recordClaudeObservation("claude", claudeAccountIdentityOf(b))
+	}
+	b.Metadata["email"] = "b-second@example.invalid"
+
+	if picked := (&SoonestResetSelector{}).pick("claude:", []*Auth{a, b}, weeklyResetTestNow.Add(time.Minute)).ID; picked != "b" {
+		t.Fatalf("pick = %q, want b: the new account is probed, not ranked used up by the first account's answer", picked)
+	}
+}
+
+func TestQuotaObservationMergeKeepsTheNewerSnapshotsAccount(t *testing.T) {
+	t.Parallel()
+
+	var first, second QuotaState
+	if first.observeAnswerHeaders("claude", weeklyResetTestHeaders(weeklyResetTestNow.Add(24*time.Hour)), weeklyResetTestNow) {
+		first.recordClaudeObservation("claude", claudeAccountIdentity{email: "first@example.invalid"})
+	}
+	if second.observeAnswerHeaders("claude", weeklyResetTestHeaders(weeklyResetTestNow.Add(60*time.Hour)), weeklyResetTestNow.Add(time.Minute)) {
+		second.recordClaudeObservation("claude", claudeAccountIdentity{email: "second@example.invalid"})
+	}
+	for name, merged := range map[string]QuotaState{
+		"older into newer": mergeQuotaObservation(second, first),
+		"newer into older": mergeQuotaObservation(first, second),
+	} {
+		if merged.observedIdentity.email != "second@example.invalid" {
+			t.Fatalf("%s: snapshot account = %q, want second@example.invalid with the newer snapshot", name, merged.observedIdentity.email)
+		}
 	}
 }
