@@ -50,13 +50,28 @@ func withClaudeAttemptAccount(ctx context.Context, auth *Auth) context.Context {
 
 // claudeAnswerFromAnotherAccount reports whether a Claude answer comes from an attempt made for
 // another account than auth now belongs to, such as a stream that outlived an account change.
-// Its headers describe that other account.
+// Like an answer for a superseded credential version, it says nothing about auth.
 func claudeAnswerFromAnotherAccount(ctx context.Context, provider string, auth *Auth) bool {
 	if ctx == nil || !isClaudeProvider(provider) {
 		return false
 	}
 	attempt, ok := ctx.Value(claudeAttemptAccountKey{}).(claudeAccountIdentity)
 	return ok && attempt.conflicts(claudeAccountIdentityOf(auth))
+}
+
+// completeClaudeIdentity adds to the account a Claude snapshot and its retained weekly reset
+// came from the fields the credential now has, such as an account UUID learned after the answer,
+// so that a later replacement that keeps the email does not inherit them. An identity of another
+// account, or one with no field to match, is left as it is.
+func (q *QuotaState) completeClaudeIdentity(provider string, current claudeAccountIdentity) {
+	if q == nil || !isClaudeProvider(provider) {
+		return
+	}
+	for _, identity := range []*claudeAccountIdentity{&q.observedIdentity, &q.weeklyReset.identity} {
+		if *identity != (claudeAccountIdentity{}) && !identity.conflicts(current) {
+			*identity = identity.completedWith(current)
+		}
+	}
 }
 
 // completedWith fills the fields id lacks from other, which must be the same account.

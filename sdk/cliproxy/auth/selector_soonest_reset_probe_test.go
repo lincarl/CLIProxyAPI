@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -399,7 +398,7 @@ func TestSoonestResetSelector_ForgetAuthReArmsProbe(t *testing.T) {
 	a := &Auth{ID: "a", Provider: "claude"}
 	b := soonestResetClaude("b", wall, soonestResetDay, "allowed")
 	assertSoonestResetPicks(t, "probe then known", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
-	selector.ForgetAuthUpTo("a", math.MaxUint64, math.MaxUint64)
+	selector.ForgetAuth("a")
 	assertSoonestResetPicks(t, "re-added credential is probed again", soonestResetPicks(selector, wall, 2, a, b), "a", "b")
 
 	affinity := NewSessionAffinitySelector(selector)
@@ -462,7 +461,7 @@ func TestSoonestResetSelector_FullProbeRecordStopsNewProbes(t *testing.T) {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d without fresh", size, recordedFresh, maxSoonestResetProbeEntries)
 	}
 
-	selector.ForgetAuthUpTo(id(0), math.MaxUint64, math.MaxUint64)
+	selector.ForgetAuth(id(0))
 	assertSoonestResetPicks(t, "freed slot allows one probe", soonestResetPicks(selector, wall, 3, fresh, b), "fresh", "b", "b")
 	if size, recordedFresh := records(); size != maxSoonestResetProbeEntries || !recordedFresh {
 		t.Fatalf("probe records = %d (fresh recorded = %v), want %d with fresh", size, recordedFresh, maxSoonestResetProbeEntries)
@@ -519,4 +518,21 @@ func TestSoonestResetSelectorPick_EqualKnownResetsTakeTurns(t *testing.T) {
 	sameC := soonestResetClaude("c", observed, 2*soonestResetDay, "allowed")
 	earlier := soonestResetClaude("b", observed, soonestResetDay, "allowed")
 	assertSoonestResetPicks(t, "earlier reset always wins", soonestResetPickSequence(t, &SoonestResetSelector{}, 4, sameA, earlier, sameC), "b", "b", "b", "b")
+}
+
+func TestSoonestResetSelector_ProviderChangeReArmsProbe(t *testing.T) {
+	t.Parallel()
+
+	wall := soonestResetTestNow
+	selector := &SoonestResetSelector{}
+	assertSoonestResetPicks(t, "probe then known", soonestResetPicks(selector, wall, 2,
+		&Auth{ID: "a", Provider: "claude"}, soonestResetClaude("b", wall, soonestResetDay, "allowed")), "a", "b")
+
+	// The credential ID a now holds a Codex credential, which reports nothing yet.
+	codexA := &Auth{ID: "a", Provider: "codex"}
+	codexB := soonestResetAuth("b", "codex", wall, map[string]string{
+		"X-Codex-Secondary-Window-Minutes": "10080",
+		"X-Codex-Secondary-Reset-At":       soonestResetEpoch(wall.Add(soonestResetDay)),
+	})
+	assertSoonestResetPicks(t, "a credential of another provider is probed", soonestResetPicks(selector, wall, 2, codexA, codexB), "a", "b")
 }

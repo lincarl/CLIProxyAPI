@@ -915,6 +915,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
 	}
+	auth.Quota.completeClaudeIdentity(auth.Provider, claudeAccountIdentityOf(auth))
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone

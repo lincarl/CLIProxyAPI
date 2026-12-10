@@ -2145,7 +2145,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					activeAuth.Store(auth)
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					didRefreshOnUnauthorized = true
-					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
+					execCtx = refreshExecCtx(withUpstreamAttemptProvider(withClaudeAttemptAccount(m.newUpstreamAttemptContext(execCtx), auth), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
@@ -4961,6 +4961,7 @@ func (m *Manager) tryRefreshVerifyAuthAfterUnauthorized(ctx context.Context, aut
 }
 
 func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64, err error) {
+	execCtx = withClaudeAttemptAccount(execCtx, auth)
 	rerr := resultErrorFromError(err)
 	if rerr != nil {
 		rerr.Message = sanitizeRenewalMessage(rerr.Message)
@@ -4986,6 +4987,7 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 }
 
 func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64) (*Auth, error) {
+	execCtx = withClaudeAttemptAccount(execCtx, auth)
 	appliedVerification := m.markResult(execCtx, Result{
 		AuthID:            auth.ID,
 		Provider:          provider,
@@ -5005,7 +5007,7 @@ func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *
 	if !okUpdated || updated == nil {
 		return nil, verifyCredentialRemovedError()
 	}
-	if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch {
+	if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || claudeAnswerFromAnotherAccount(execCtx, provider, updated) {
 		return updated, verifyCredentialSupersededError()
 	}
 	if !appliedVerification || !updated.InferenceVerified {
