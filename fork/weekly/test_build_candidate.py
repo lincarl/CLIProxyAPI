@@ -17,11 +17,18 @@ FAKE_DOCKER = r'''#!/usr/bin/env python3
 import gzip, hashlib, io, json, os, sys, tarfile
 
 args = sys.argv[1:]
-with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
-    log.write(json.dumps(args) + "\n")
-scenario = json.loads(os.environ["FAKE_DOCKER_SCENARIO"])
-state_path = os.environ["FAKE_DOCKER_STATE"]
-state = json.load(open(state_path)) if os.path.exists(state_path) else {}
+here = os.path.dirname(os.path.realpath(__file__))
+config_path = os.path.join(os.environ.get("DOCKER_CONFIG", "/nonexistent"), "config.json")
+with open(os.path.join(here, "calls.jsonl"), "a") as log:
+    log.write(json.dumps({"args": args, "env": dict(os.environ),
+                          "config": open(config_path).read() if os.path.exists(config_path) else None}) + "\n")
+scenario = json.load(open(os.path.join(here, "scenario.json")))
+state_path = os.path.join(here, "state.json")
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": {}, "runs": {}, "tests": {}}
+
+
+def save_state():
+    json.dump(state, open(state_path, "w"))
 
 
 def opt(name):
@@ -74,7 +81,7 @@ def image(tag):
     """The image ID docker image inspect reports and the files docker save writes, in the layout of
     Docker 25+ with the classic image store, or with the containerd store for variant containerd."""
     variant = scenario.get("save", "")
-    binary, config_example = bytes.fromhex(state[tag]["binary"]), bytes.fromhex(state[tag]["config"])
+    binary, config_example = bytes.fromhex(state["images"][tag]["binary"]), bytes.fromhex(state["images"][tag]["config"])
     if variant == "tamper":
         binary += b"tampered"
     layers = [layer_tar([("etc", "dir", None, 0o755), ("etc/os-release", "file", b"ID=debian\n", 0o644)]),
@@ -123,48 +130,75 @@ ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00\x3e\x00"
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     print(json.dumps({"mediaType": "application/vnd.oci.image.index.v1+json",
                       "digest": "sha256:" + hashlib.sha256(args[-1].encode()).hexdigest(), "size": 1}))
-elif args[:2] == ["buildx", "build"] and "--load" not in args:
+elif args[:2] == ["buildx", "build"] and opt("--target") == ["checked"]:
     lane = scenario.get(os.path.basename(args[-1]), {})
     for required in ("main.go", "config.example.yaml"):
         if not os.path.isfile(os.path.join(args[-1], "src", required)):
             sys.exit("lane context lacks src/" + required)
     dest = [o for o in opt("--output") if o.startswith("type=local,dest=")][0].split("=", 2)[2]
-    os.makedirs(dest)
-    if opt("--target") == ["retest-result"]:
-        write(os.path.join(dest, "go-test.exit"), "%d\n" % lane["retry_go_test"])
-        write(os.path.join(dest, "go-test.log"), lane.get("retry_go_test_log", ""))
-        sys.exit(0)
-    write(os.path.join(dest, "gofmt.exit"), "0\n")
-    write(os.path.join(dest, "gofmt.log"), "".join(f + "\n" for f in lane.get("gofmt", [])))
-    write(os.path.join(dest, "build.exit"), "0\n")
-    write(os.path.join(dest, "build.log"), "")
-    write(os.path.join(dest, "CLIProxyAPI"), ELF + (build_arg("COMMIT") + build_arg("BUILD_DATE")).encode())
-    write(os.path.join(dest, "go-test.exit"), "%d\n" % lane.get("go_test", 0))
-    if lane.get("go_test_log_link"):
-        os.symlink(lane["go_test_log_link"], os.path.join(dest, "go-test.log"))
+    for folder in ("build", "tested", "evidence", "contract"):
+        os.makedirs(os.path.join(dest, folder))
+    write(os.path.join(dest, "build", "gofmt.exit"), "0\n")
+    if lane.get("gofmt_log_link"):
+        os.symlink(lane["gofmt_log_link"], os.path.join(dest, "build", "gofmt.log"))
     else:
-        write(os.path.join(dest, "go-test.log"), lane.get("go_test_log", ""))
-    write(os.path.join(dest, "contract.exit"), "%d\n" % lane.get("contract_exit", 0))
-    write(os.path.join(dest, "contract.log"), "")
+        write(os.path.join(dest, "build", "gofmt.log"), "".join(f + "\n" for f in lane.get("gofmt", [])))
+    write(os.path.join(dest, "build", "build.exit"), "0\n")
+    write(os.path.join(dest, "build", "build.log"), "")
+    binary = ELF + (build_arg("COMMIT") + build_arg("BUILD_DATE")).encode()
+    contract = open(os.path.join(args[-1], "contract.py"), "rb").read()
+    sealed = {"CLIProxyAPI": sha(binary), "contract.py": sha(contract if lane.get("seal") != "other-contract" else b"other")}
+    after = dict(sealed, CLIProxyAPI=sha(binary + b"x")) if lane.get("seal") == "changed-during-contract" else sealed
+    write(os.path.join(dest, "tested", "CLIProxyAPI"), binary + (b"x" if lane.get("seal") == "binary-swapped" else b""))
+    write(os.path.join(dest, "tested", "contract.py"), contract)
+    write(os.path.join(dest, "tested", "sealed.sha256"), "".join(f"{v}  {k}\n" for k, v in sealed.items()))
+    write(os.path.join(dest, "evidence", "after.sha256"), "".join(f"{v}  {k}\n" for k, v in after.items()))
+    write(os.path.join(dest, "contract", "contract.exit"), "%d\n" % lane.get("contract_exit", 0))
+    write(os.path.join(dest, "contract", "contract.log"), "")
     if lane.get("report_fifo"):
-        os.mkfifo(os.path.join(dest, "contract.json"))
+        os.mkfifo(os.path.join(dest, "contract", "contract.json"))
     elif lane.get("report") is not None:
-        write(os.path.join(dest, "contract.json"), json.dumps(lane["report"]))
+        write(os.path.join(dest, "contract", "contract.json"), json.dumps(lane["report"]))
+elif args[:2] == ["buildx", "build"] and opt("--target") == ["tests"]:
+    state["tests"][opt("--tag")[0]] = os.path.basename(args[-1])
+    save_state()
 elif args[:2] == ["buildx", "build"]:
     ctx = args[-1]
     tag = opt("--tag")[0]
-    state[tag] = {"binary": open(os.path.join(ctx, "CLIProxyAPI"), "rb").read().hex(),
-                  "config": open(os.path.join(ctx, "config.example.yaml"), "rb").read().hex()}
-    json.dump(state, open(state_path, "w"))
+    state["images"][tag] = {"binary": open(os.path.join(ctx, "CLIProxyAPI"), "rb").read().hex(),
+                            "config": open(os.path.join(ctx, "config.example.yaml"), "rb").read().hex()}
+    save_state()
+elif args[:2] == ["network", "inspect"]:
+    network = scenario.get("network", {"Name": args[-1], "Driver": "bridge", "Internal": True, "EnableIPv6": False,
+                                       "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}, "Containers": {}})
+    if network is None:
+        sys.exit("Error response from daemon: network " + args[-1] + " not found")
+    print(json.dumps(network))
+elif args[0] == "run":
+    image = args[args.index("--log-driver") + 2]
+    lane = scenario.get(state["tests"][image], {})
+    command = args[args.index(image) + 1:]
+    if command[:3] == ["python3", "-I", "/tools/netcheck.py"]:
+        probe = lane.get("probe", {"isolated": True, "problems": []})
+        print(json.dumps(probe))
+        sys.exit(0 if probe["isolated"] else 1)
+    runs = state["runs"].get(image, 0)
+    state["runs"][image] = runs + 1
+    save_state()
+    sys.stdout.write(lane.get("go_test_log" if runs == 0 else "retry_go_test_log", ""))
+    sys.exit(lane.get("go_test", 0) if runs == 0 else lane["retry_go_test"])
 elif args[:2] == ["image", "inspect"]:
     tag = args[-1]
-    if tag not in state:
+    if tag not in state["images"]:
         sys.exit("Error: No such image: " + tag)
     print(json.dumps([{"Id": image(tag)[0], "Os": "linux", "Architecture": scenario.get("image_architecture", "amd64"),
                        "RepoTags": [tag]}]))
 elif args[:2] == ["image", "rm"]:
-    state.pop(args[-1], None)
-    json.dump(state, open(state_path, "w"))
+    state["images"].pop(args[-1], None)
+    state["tests"].pop(args[-1], None)
+    save_state()
+elif args[0] == "rm":
+    pass
 elif args[0] == "save":
     with tarfile.open(opt("-o")[0], mode="w") as tar:
         for name, data in image(args[-1])[1].items():
@@ -188,7 +222,7 @@ CHECKS = (("plain.discovery", "discovery reaches each top-tier account once", No
 STOCK_FAILURES = tuple(check_id for check_id, _, reason in CHECKS if reason)
 
 
-def report(failed=(), drop=(), exit_code=None, unexpected=(), binary="/tmp/out/CLIProxyAPI"):
+def report(failed=(), drop=(), exit_code=None, unexpected=(), binary="/opt/tested/CLIProxyAPI"):
     checks = [{"id": check_id, "check": name, "passed": check_id not in failed, "detail": "fixture",
                "stock_expected": "fail" if reason else "pass", "stock_failure_reason": reason}
               for check_id, name, reason in CHECKS if check_id not in drop]
@@ -375,27 +409,35 @@ class BuilderTest(unittest.TestCase):
     def build(self, output, scenario=None, extra_env=None, dockerfile_sha256=hashlib.sha256(DOCKERFILE).hexdigest(),
               flakes=(), **override):
         scenario = scenario if scenario is not None else {"stock": STOCK, "patched": PATCHED}
-        calls = os.path.join(self.tmp.name, "calls-%d.jsonl" % self.count)
-        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_DOCKER_LOG": calls,
-               "FAKE_DOCKER_SCENARIO": json.dumps(scenario), "FAKE_DOCKER_STATE": calls + ".state"}
-        env.update(extra_env or {})
+        calls = os.path.join(self.bin, "calls.jsonl")
+        for leftover in (calls, os.path.join(self.bin, "state.json")):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+        with open(os.path.join(self.bin, "scenario.json"), "w") as handle:
+            json.dump(scenario, handle)
         with mock.patch.object(bc, "OFFICIAL_URL", "file://" + self.fx.upstream), \
+                mock.patch.object(bc, "SAFE_PATH", self.bin + os.pathsep + bc.SAFE_PATH), \
                 mock.patch.object(bc, "FORK_URL", "file://" + self.fx.fork), \
                 mock.patch.object(bc, "UPSTREAM_DOCKERFILE_SHA256", dockerfile_sha256), \
                 mock.patch.object(bc, "KNOWN_FLAKES", flakes), \
-                mock.patch.dict(os.environ, env), \
+                mock.patch.dict(os.environ, extra_env or {}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = bc.main(self.argv(output, **override))
-        docker = []
+        self.calls = []
         if os.path.exists(calls):
             with open(calls) as handle:
-                docker = [json.loads(line) for line in handle]
+                self.calls = [json.loads(line) for line in handle]
+        docker = [call["args"] for call in self.calls]
         result_path = os.path.join(output, "result.json")
         result = json.load(open(result_path)) if os.path.exists(result_path) else None
         return code, result, docker, err.getvalue()
 
     def lane_builds(self, docker):
-        return [os.path.basename(call[-1]) for call in docker if call[:2] == ["buildx", "build"]]
+        return [os.path.basename(call[-1]) for call in docker if call[:2] == ["buildx", "build"] and "checked" in call]
+
+    def go_test_runs(self, docker, label):
+        return sum(1 for call in docker if call[0] == "run" and call[call.index("--name") + 1].startswith(
+            f"cliproxyapi-weekly-{label}-") and "go" in call)
 
     def assert_status(self, code, result, status):
         self.assertEqual(result["status"], status, result)
@@ -501,7 +543,7 @@ class BuilderTest(unittest.TestCase):
 
     def test_lane_results_are_read_without_following_links_or_blocking(self):
         cases = {
-            "go test log links to a host file": dict(STOCK, go_test=1, go_test_log_link=self.host_secret),
+            "gofmt log links to a host file": dict(STOCK, gofmt_log_link=self.host_secret),
             "contract report is a FIFO": dict(STOCK, report_fifo=True),
         }
         for name, stock in cases.items():
@@ -512,6 +554,37 @@ class BuilderTest(unittest.TestCase):
                 self.assert_status(code, result, "error")
                 self.assertIn("not a regular file", result["reason"])
                 self.assertNotIn("host-secret-value", json.dumps(result))
+
+    def test_go_test_runs_only_on_a_proven_isolated_network(self):
+        isolated = {"Name": "cliproxyapi-weekly-tests", "Driver": "bridge", "Internal": True, "EnableIPv6": False,
+                    "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}, "Containers": {}}
+        cases = {
+            "network missing": ({"network": None}, "no network"),
+            "network not internal": ({"network": dict(isolated, Internal=False)}, "not internal"),
+            "host keeps an address on the network": ({"network": dict(isolated, Options={})}, "gateway mode"),
+            "another container is attached": ({"network": dict(isolated, Containers={"abc": {"Name": "db"}})}, "attached"),
+            "the container can still get out": ({"stock": dict(STOCK, probe={"isolated": False, "problems": ["reached 1.1.1.1:443"]})},
+                                                 "reached 1.1.1.1:443"),
+        }
+        for name, (scenario, needle) in cases.items():
+            with self.subTest(name):
+                code, result, docker, _ = self.build(self.output(), dict({"stock": STOCK, "patched": PATCHED}, **scenario))
+                self.assert_status(code, result, "error")
+                self.assertIn(needle, result["reason"])
+                self.assertEqual(self.go_test_runs(docker, "go-test"), 0)
+
+    def test_lane_must_show_the_contract_ran_the_exported_binary_unchanged(self):
+        cases = {
+            "exported binary is not the sealed one": "binary-swapped",
+            "binary changed while the contract ran": "changed-during-contract",
+            "lane sealed another contract": "other-contract",
+        }
+        for name, seal in cases.items():
+            with self.subTest(name):
+                code, result, docker, _ = self.build(self.output(), {"stock": STOCK, "patched": dict(PATCHED, seal=seal)})
+                self.assert_status(code, result, "error")
+                self.assertEqual(result["stage"], "patched")
+                self.assertFalse(any("--load" in call and "--target" not in call for call in docker))
 
     def test_stock_meeting_the_contract_builds_nothing_patched(self):
         out = self.output()
@@ -623,10 +696,17 @@ class BuilderTest(unittest.TestCase):
         hostile = os.path.join(self.tmp.name, "hostile.gitconfig")
         with open(hostile, "w") as handle:
             handle.write('[core]\n\thooksPath = %s\n[url "file:///nonexistent/"]\n\tinsteadOf = file://\n' % hooks)
+        caller_docker = os.path.join(self.tmp.name, "caller-docker")
+        os.makedirs(caller_docker, exist_ok=True)
+        with open(os.path.join(caller_docker, "config.json"), "w") as handle:
+            json.dump({"auths": {"registry.example.invalid": {"auth": "c2VjcmV0"}},
+                       "proxies": {"default": {"httpsProxy": "http://198.51.100.1:3128"}}}, handle)
 
         out = self.output()
-        code, result, docker, _ = self.build(out, extra_env={"GIT_CONFIG_GLOBAL": hostile, "GIT_DIR": "/nonexistent",
-                                                             "TAR_OPTIONS": "--exclude=main.go"})
+        code, result, docker, _ = self.build(out, extra_env={
+            "GIT_CONFIG_GLOBAL": hostile, "GIT_DIR": "/nonexistent", "TAR_OPTIONS": "--exclude=main.go",
+            "DOCKER_CONFIG": caller_docker, "DOCKER_HOST": "tcp://198.51.100.1:2375", "DOCKER_CONTEXT": "remote",
+            "BUILDX_BUILDER": "remote", "HTTPS_PROXY": "http://198.51.100.1:3128"})
         self.assert_status(code, result, "candidate")
         self.assertFalse(os.path.exists(marker))
         with open(os.path.join(out, "receipt.json")) as handle:
@@ -652,8 +732,27 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(receipt["image"]["files"]["CLIProxyAPI/CLIProxyAPI"], {"sha256": receipt["binary"]["sha256"], "mode": "0755"})
         self.assertEqual(len(receipt["image"]["layers"]), 2)
         flat = [arg for call in docker for arg in call]
-        for forbidden in ("push", "--push", "login", "prune", "run", "--secret", "--ssh", "rmi"):
+        for forbidden in ("push", "--push", "login", "prune", "--secret", "--ssh", "rmi", "--privileged", "-v", "--volume",
+                          "--mount", "-e", "--env"):
             self.assertNotIn(forbidden, flat)
+        for call in self.calls:
+            self.assertEqual(sorted(call["env"]), ["DOCKER_CONFIG", "DOCKER_HOST", "HOME", "LC_ALL", "PATH", "TZ"])
+            self.assertEqual((call["env"]["DOCKER_HOST"], call["config"]), ("unix:///var/run/docker.sock", "{}"))
+        containers = [call for call in docker if call[0] == "run"]
+        self.assertEqual(len(containers), 4)
+        for call in containers:
+            options = call[:call.index("--log-driver") + 2]
+            self.assertEqual(options[options.index("--network") + 1], "cliproxyapi-weekly-tests")
+            for option in ("--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10001:10001"):
+                self.assertIn(option, options)
+            self.assertIn(["rm", "--force", options[options.index("--name") + 1]], docker)
+        for lane in ("stock", "patched"):
+            evidence = receipt["lanes"][lane]
+            self.assertEqual(evidence["binary_sha256"], evidence["sealed"]["CLIProxyAPI"])
+            self.assertEqual(evidence["sealed"], evidence["after_contract"])
+            self.assertEqual(evidence["sealed"]["contract.py"], hashlib.sha256(CONTRACT).hexdigest())
+            self.assertEqual((evidence["go_test"]["exit"], evidence["go_test"]["repeat"]), (0, None))
+        self.assertEqual(receipt["lanes"]["patched"]["binary_sha256"], receipt["binary"]["sha256"])
 
         again = self.output()
         code, _, _, _ = self.build(again)
@@ -685,9 +784,13 @@ class BuilderTest(unittest.TestCase):
                 out = self.output()
                 code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED}, flakes=flakes)
                 self.assert_status(code, result, status)
-                self.assertEqual(sum(1 for call in docker if "retest-result" in call), repeats)
+                self.assertEqual(self.go_test_runs(docker, "go-test-retry"), repeats)
                 with open(os.path.join(out, "stock", "go-test.log")) as handle:
                     self.assertEqual(handle.read(), stock["go_test_log"])
+                if status == "candidate":
+                    with open(os.path.join(out, "receipt.json")) as handle:
+                        go_test = json.load(handle)["lanes"]["stock"]["go_test"]
+                    self.assertEqual((go_test["exit"], go_test["known_flakes"], go_test["repeat"]["exit"]), (1, [TUNNEL_TEST], 0))
 
 
 def edit(text, old, new):
@@ -751,6 +854,29 @@ class KnownFlakeTest(unittest.TestCase):
                 flakes, reason = bc.known_flakes_only(log, code, lane, sources)
                 self.assertIsNone(flakes)
                 self.assertIn(needle, reason)
+
+
+class NetworkCheckTest(unittest.TestCase):
+    def test_only_a_network_with_no_way_out_counts_as_isolated(self):
+        import netcheck
+        isolated = {"routes": [("eth0", "172.30.0.0", "0.0.0.0", "255.255.0.0")], "ipv6": [], "ipv6_defaults": [],
+                    "resolved": False, "public": {"1.1.1.1:443": "ENETUNREACH"}, "gateways": {"172.30.0.1:9": "EHOSTUNREACH"},
+                    "neighbors": []}
+        self.assertEqual(netcheck.problems(**isolated), [])
+        cases = {
+            "only loopback, which the WebRTC tests cannot use": ({"routes": []}, "WebRTC"),
+            "a default route": ({"routes": isolated["routes"] + [("eth0", "0.0.0.0", "172.30.0.1", "0.0.0.0")]}, "default IPv4 route"),
+            "an IPv6 address": ({"ipv6": ["eth0"]}, "IPv6 address on eth0"),
+            "a DNS answer": ({"resolved": True}, "DNS answers"),
+            "a public connection": ({"public": {"1.1.1.1:443": "connected"}}, "reached 1.1.1.1:443"),
+            "the host answers on the gateway address": ({"gateways": {"172.30.0.1:9": "ECONNREFUSED"}}, "gateway address"),
+            "another host answers": ({"neighbors": [("172.30.0.7", "eth0")]}, "neighbor 172.30.0.7"),
+        }
+        for name, (change, needle) in cases.items():
+            with self.subTest(name):
+                found = netcheck.problems(**dict(isolated, **change))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(needle, found[0])
 
 
 if __name__ == "__main__":
