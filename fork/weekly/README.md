@@ -71,9 +71,16 @@ of bounded size and never follows a symlink or opens a FIFO in them.
 8. Packages the exact binary that the patched lane tested into
    `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
    `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
-   upstream image), loads it under a new unique local tag, saves it and checks
-   that the saved archive holds that image ID, a linux/amd64 config and the
-   tested binary and config file.
+   upstream image), loads it under a new unique local tag and saves it with
+   `docker save`. It then checks the whole archive: `index.json`, the image
+   manifest, the config and every layer must match their digests and each
+   other, `manifest.json` must name the same tag, config and layers in the
+   same order, the inspected image ID must be the config or index digest, the
+   config must be linux/amd64 and start `./CLIProxyAPI` in `/CLIProxyAPI`, and
+   the filesystem that results from applying the layers in order, with their
+   deletions, must hold the tested binary and config file as regular files.
+   It reads the OCI layout that `docker save` writes from Docker 25 on, with
+   the classic or the containerd image store, and refuses anything else.
 
 The binary is built with the upstream Dockerfile's flags. `main.Version` is the
 tag, `main.Commit` the full candidate commit and `main.BuildDate` the
@@ -129,8 +136,12 @@ check IDs, names and expected outcomes as on stock.
   branch, tip and ordered commits, the candidate commit, tree and the commit
   each replayed commit came from, contract hash and results, base image
   digests, hashes of the builder files, binary hash and version metadata,
-  image ID, config digest and local tag, and the archive name, size and
-  SHA-256.
+  image ID, config digest and local tag, the manifest and index digests, the
+  ordered layers with their digests and diff IDs, the checked files with
+  their hashes and modes, and the archive name, size and SHA-256. The
+  archive and the receipt get their names only after every check passed, so
+  a failed run leaves neither. A run that fails after loading the image
+  removes its unique tag again.
 - `cliproxyapi-<tag>-soonest-reset-<commit>.tar.gz` (candidate only), a
   gzipped `docker save` archive. Load it with `docker load -i`.
 - `candidate.bundle` (candidate only), a Git bundle of the candidate branch
