@@ -6,12 +6,14 @@ and to tell when an official release no longer needs it.
 
 ## Patch series
 
-The series sits on an official stable tag, oldest commit first.
+The series sits on an official stable tag, oldest commit first. It was first
+cut on v8.1.0 and replayed onto v8.1.20.
 
 1. `feat(routing): add soonest-reset credential routing strategy`. The net diff
    of upstream PR [#7206](https://github.com/router-for-me/CLIProxyAPI/pull/7206)
    at head `0457a2a4632c53f19611d402bb2b9b02b7aa6db0`, authored by OmarAlex24.
-   The commit message lists the six PR commits and the two conflict resolutions.
+   The commit message lists the six PR commits and the conflict resolutions on
+   v8.1.0 and v8.1.20.
 2. `fix(routing): keep the case-insensitive round-robin rotation key`. A
    compatibility fix for v8.1.0, kept apart from the import.
 3. `chore(fork): add soonest-reset contract check and replay procedure`. This
@@ -21,14 +23,24 @@ The series sits on an official stable tag, oldest commit first.
 6. `chore(fork): cover token counts and Retry-After-only 429s in the contract`.
 7. `fix(routing): retain the Claude weekly reset where answers are observed`.
 8. `chore(fork): cover a sticky Retry-After-only 429 in the contract`.
+9. `fix(routing): keep a newer Claude quota snapshot when an older stream ends`.
+10. `fix(routing): rank a Claude credential that changed account as a new one`.
+11. `fix(routing): keep a fresh Claude weekly rejection over a passed retained reset`.
+12. `fix(routing): let a used-up Claude top tier yield to a usable lower tier`.
+13. `fix(routing): keep the v8 session-affinity release away from soonest-reset probes`.
+14. `chore(fork): require one upstream attempt per steady-state request in the contract`.
+15. `docs(fork): document the v8.1.20 review fixes and remaining limits`. This
+    README.
 
-Commits 2, 4, 5 and 7 are fork fixes on top of the import. Commits 4, 5 and 7
-fix routing blockers that reviews of real Claude traffic found. Commit 7
-replaces the selector cache that commit 5 added.
+Commits 2, 4, 5, 7 and 9 to 13 are fork fixes on top of the import. Commits 4,
+5 and 7 fix routing blockers that reviews of real Claude traffic found. Commit 7
+replaces the selector cache that commit 5 added. Commits 9 to 13 fix defects
+that two independent reviews of the v8.1.20 replay reproduced. Commit 4 needed
+a conflict resolution on v8.1.20, which its message records.
 
-A newer head of PR #7206 is a candidate for review, not an automatic source.
-Re-pin it only after reviewing the new diff, and keep the import commit equal to
-the PR diff.
+PR #7206 was closed without being merged; its head is unchanged. A newer head is
+a candidate for review, not an automatic source. Re-pin it only after reviewing
+the new diff, and keep the import commit equal to the PR diff.
 
 ## Behavior
 
@@ -38,15 +50,29 @@ the PR diff.
   `/v0/management/routing/strategy` endpoint still rejects the value. Aliases
   are `soonestreset`, `reset-first` and `resetfirst`.
 - The manager first narrows the candidates as for every strategy, which keeps
-  model eligibility, cooldowns, priority tiers, retries and failover. Inside the
-  highest available priority tier the selector picks the credential whose
-  weekly window (`anthropic-ratelimit-unified-7d-reset`) resets soonest.
+  model eligibility, cooldowns, retries and failover. Inside the highest
+  available priority tier the selector picks the credential whose weekly window
+  (`anthropic-ratelimit-unified-7d-reset`) resets soonest.
 - The 5-hour reset does not affect the order. A used-up 5-hour or weekly
   window, with status `rejected` or utilization of 1 or more, sorts the
   credential last until that window resets. A 429 still puts the credential in
   cooldown, and the request fails over to the next soonest credential.
+- When Claude reports every credential of the top tier used up, the highest
+  lower tier with a usable credential takes new requests instead, so that a
+  request with `max-retry-credentials: 1` does not spend its only attempt on a
+  429. A tier with one usable credential keeps its priority. When every tier is
+  used up, the top tier is still tried, as before. Codex and other providers
+  never make a tier yield.
 - With session affinity, existing bindings stay on their credential. Only new
-  sessions follow the ranking.
+  sessions follow the ranking. Changing `routing.strategy` by hot reload builds
+  a new session-affinity selector, so existing bindings are lost and the next
+  request of each session picks again. Stock v8.1.20 does the same on every
+  strategy switch, for example from `round-robin` to `fill-first` with the same
+  affinity settings. Keeping the bindings would need a change to the shared
+  session-affinity code, so the patch leaves it.
+- The v8 session-affinity release (`DELETE /v8/management/routing/session-affinity`)
+  only releases bindings. With affinity disabled it reports `"active": false`
+  and leaves soonest-reset untouched.
 - The signals are the passive quota headers the proxy already stores from each
   upstream response. Nothing is polled, no token is fetched or refreshed for
   this, and no auth file or priority is written.
@@ -68,18 +94,29 @@ headers that come back. Bounds:
   `Retry-After` would erase a known weekly reset. The proxy therefore keeps the
   last valid weekly reset of each Claude credential separately, set wherever it
   accepts an answer's headers, for sticky and fresh requests alike. A sparse
-  answer does not renew it, an older one never replaces a newer one, and it is
-  ignored once the credential belongs to another account (a different account
-  UUID or email). soonest-reset ranks by it only while the stored headers carry
-  no weekly reset.
+  answer does not renew it, and an older one never replaces a newer one.
+  soonest-reset ranks by it while the stored headers carry no valid weekly
+  reset, which includes a malformed one. It ends a used-up window that the
+  stored headers report only if it was still ahead when they were observed, so
+  a fresh weekly rejection without a reset is not cancelled by an older reset
+  that had already passed.
+- Claude headers are stamped with the time they arrived, not the time the
+  request finished, and older headers never replace newer ones. A long stream
+  therefore cannot bring back the reset it saw at its start.
+- Every Claude snapshot and probe records the account it came from (account
+  UUID or email). When the credential belongs to another account, its stored
+  headers and retained reset are ignored and it gets one probe like a new
+  credential.
 - When a known weekly reset passes, the credential is probed once more for that
   rollover. Rollovers less than half a window apart (3.5 days for Claude) count
   as one.
 - A credential still unknown after its probe ranks after every credential with
   a known reset and before used-up ones. Equal ranks take turns.
 - The probe record holds at most 4096 credentials and evicts nothing. Past the
-  cap, new credentials are not probed and rank as unknown. Removing a credential
-  drops its record.
+  cap, new credentials are not probed and rank as unknown. Removing or
+  disabling a credential drops its record, so it is probed again when it
+  returns. A hot reload that builds a new selector, such as a change of the
+  session-affinity settings, starts with an empty record.
 - Cooldowns apply before ranking, so a probe never goes to a cooling credential.
 
 ### Scope taken from the PR
@@ -104,8 +141,13 @@ python3 -I fork/soonest-reset/contract.py \
   --report dev-temp/contract-run.json
 ```
 
-Exit code 0 means every check passed, 1 means a check failed and 2 means a setup
-error.
+Exit code 0 means every check passed, 1 means a check failed and 2 means a
+harness or setup error. Exit 2 covers a missing binary, a proxy that exits, a
+timeout and a SIGINT, SIGTERM or SIGHUP to the harness. In each case the harness
+stops the proxy and writes the report, with a `harness_error` field and the
+checks that ran before the error. A request counts as served by one account only
+when it made exactly one upstream attempt, so an extra attempt fails the steady
+state checks. Failover checks compare the exact attempts.
 
 The binary runs with a minimal environment, a `HOME` inside the work folder, no
 `.env`, and `SSL_CERT_FILE` pointing at a throwaway test CA. All outbound traffic
@@ -142,11 +184,12 @@ The checks, in five runs of the binary:
   fresh sessions go to c again, and once c reports a later reset they follow
   the real order.
 
-Stock v8.1.0 passes 9 of the 19 checks, because it treats `soonest-reset` as
-round-robin. The patched build passes all 19. Without commit 7 it passes 17:
-the two sticky checks fail. Without commits 4, 5 and 7 it passed 13 of the
-first 15. Weekly rollover and the probe bounds need a controllable clock, so
-unit tests cover them.
+Stock v8.1.0 and stock v8.1.20 pass 9 of the 19 checks, because they treat
+`soonest-reset` as round-robin. The patched build passes all 19. On v8.1.0,
+without commit 7 it passed 17 (the two sticky checks failed), and without
+commits 4, 5 and 7 it passed 13 of the first 15. Weekly rollover and the probe
+bounds need a controllable clock, so unit tests cover them. The contract does
+not cover commits 9 to 13; Go tests in `sdk/cliproxy/auth` do.
 
 ## Weekly replay
 
@@ -156,8 +199,8 @@ tag's `go.mod` requires.
 
 ```sh
 GOPATH="$HOME/dev-tools/gopath" fork/soonest-reset/replay.sh \
-  --onto v8.1.1 \
-  --series v8.1.0..feat/soonest-reset-routing \
+  --onto v8.1.21 \
+  --series v8.1.20..feat/soonest-reset-routing-v8.1.20 \
   --go ~/dev-tools/go-1.26.10/go/bin/go
 ```
 
@@ -174,7 +217,8 @@ It stops at the first failure:
    Exit 3 means a conflict.
 4. It checks gofmt, builds, and runs `go test ./...` (`--quick` tests only the
    changed packages). Exit 4 means a failure.
-5. It runs the contract on the patched build. Exit 5 means a failure.
+5. It runs the contract on the patched build. Exit 5 means a failed check and
+   exit 6 a harness error.
 
 Exit 0 leaves a local branch ready for review and the binary under
 `dev-temp/replay/<tag>-<time>/`. The next week, pass the new branch as the
@@ -196,23 +240,43 @@ like. Until then, keep replaying.
   no weekly reset back (a transport error, an error without quota headers, or
   a `Retry-After`-only 429), ranks as unknown until a restart or its removal.
   It still gets traffic when every known credential is cooling or used up.
-- The retained weekly reset covers Claude only. Codex snapshots can lose their
-  windows the same way.
+- The retained weekly reset, the account check, the header arrival time and the
+  tier rule cover Claude only. Codex snapshots can lose their windows the same
+  way, and Codex runs the stock image.
 - An account change is recognized by the account UUID or email in the
-  credential. A credential that carries neither cannot be told apart.
-- The probe record is kept per credential ID. A credential that changes account
-  keeps its spent probe, so the new account ranks as unknown until a restart or
-  its removal.
+  credential. A credential that carries neither cannot be told apart. Cooldowns
+  that the previous account earned stay on the credential ID, as for every
+  strategy.
 - Reset timestamps are not checked against the window length. A malformed far
   future reset would rank a credential behind every credential with a sooner
-  reset until it reports another one.
+  reset until it reports another one. Each upstream controls its own rank, so a
+  relay behind a Claude API key with a custom `base_url` that reports a near
+  reset attracts the new sessions of its tier.
+- The Manager calls the selector with the provider `mixed` and no model, so
+  equally ranked credentials take turns in one rotation shared by every model,
+  and Codex websocket clients lose their preference for websocket-capable
+  credentials.
+- Codex live calls and the Codex alpha search pick a credential without
+  recording the answer, so after a restart they can spend a Codex credential's
+  probe. Claude is not affected.
+- The contract covers the behavior of commits 1 to 8. A stock release that
+  passes it could still lack the fixes of commits 9 to 13, so check those
+  before retiring the patch.
+- The harness cannot stop the proxy when it is itself killed with SIGKILL.
+- `replay.sh` matches the upstream remote by the end of its URL and checks the
+  release on GitHub by tag name. It does not compare the tag's commit with
+  GitHub.
 
 ## Known issues outside the patch
 
 - `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure`
   in `internal/runtime/executor` is flaky upstream. It failed 6 of 30 runs on
-  stock v8.1.0. A full `go test ./...` can fail on it, so rerun before treating
-  a replay as broken.
+  stock v8.1.0, and 26 of 90 on stock v8.1.20 against 28 of 90 on the patched
+  build in alternating runs. A full `go test ./...` can fail on it, so rerun
+  before treating a replay as broken.
+- `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray` in the same
+  package fails when its 20 ms time limit is exceeded. On stock v8.1.20 it
+  failed 11 of 100 runs on an idle machine and 61 of 100 under CPU load.
 - `TestInPlaceByteWritesAreReviewed` in `internal/util` scans every Go file
   under the checkout, including `dev-temp/`. A worktree left in `dev-temp/` makes
   it fail, so `replay.sh` removes its worktrees when it succeeds.
