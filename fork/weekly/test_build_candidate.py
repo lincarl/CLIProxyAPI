@@ -124,28 +124,34 @@ STOCK = {"contract_exit": 1, "report": report(failed=bc.SOONEST_CHECKS + ("a che
 PATCHED = {"contract_exit": 0, "report": report()}
 
 MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
-TUNNEL_FLAKE = (MODULE + "/internal/api", "TestServerWebsocketTunnel_EndToEndAndTenantIsolation",
-                '    server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}\n')
+TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+TUNNEL_TEST = "TestServerWebsocketTunnel_EndToEndAndTenantIsolation"
 AISTUDIO_TEST = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure"
-AISTUDIO_FLAKE = (MODULE + "/internal/runtime/executor", AISTUDIO_TEST + "/stream_end",
-                  "    aistudio_executor_test.go:804: timed out waiting for conductor result\n")
+# The blobs of the flaky tests and the code they exercise at official v8.1.20.
+V8_1_20_SOURCES = {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
+                   "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420",
+                   "internal/runtime/executor/aistudio_executor_test.go": "5334a6e2b0d922698033eceb723e26f5f0b4631b",
+                   "internal/runtime/executor/gemini_executor_test.go": "421864fbb6f0273931f22372052a9ea7c203b995"}
 
 
-def go_test_log(*failures, extra=(), parent_output=""):
-    events = [{"Action": "start", "Package": MODULE + "/internal/config"},
-              {"Action": "output", "Package": MODULE + "/internal/config", "Output": "ok\n"},
-              {"Action": "pass", "Package": MODULE + "/internal/config"}]
-    for package, test, output in failures:
-        events += [{"Action": "run", "Package": package, "Test": test},
-                   {"Action": "output", "Package": package, "Test": test, "Output": output},
-                   {"Action": "fail", "Package": package, "Test": test}]
-        if "/" in test:
-            parent = test.split("/")[0]
-            events += [{"Action": "output", "Package": package, "Test": parent, "Output": parent_output + f"--- FAIL: {parent} (3.01s)\n"},
-                       {"Action": "fail", "Package": package, "Test": parent}]
-    for package in sorted({failure[0] for failure in failures}):
-        events += [{"Action": "output", "Package": package, "Output": "FAIL\n"}, {"Action": "fail", "Package": package}]
-    return "".join(json.dumps(event) + "\n" for event in events + list(extra))
+def testdata(name):
+    """go test -json output captured from Go 1.26.10. tunnel-flake and aistudio-flake are failing
+    runs of unchanged v8.1.20; toy-* come from a package with the same module path, test name and
+    failure line, with a second test that crashes or prints extra output."""
+    with open(os.path.join(TESTDATA, name)) as handle:
+        return handle.read()
+
+
+def go_test_log(package, test, output):
+    events = [{"Action": "start", "Package": package}, {"Action": "run", "Package": package, "Test": test},
+              {"Action": "output", "Package": package, "Test": test, "Output": f"=== RUN   {test}\n"},
+              {"Action": "output", "Package": package, "Test": test, "Output": output},
+              {"Action": "output", "Package": package, "Test": test, "Output": f"--- FAIL: {test} (0.01s)\n"},
+              {"Action": "fail", "Package": package, "Test": test},
+              {"Action": "output", "Package": package, "Output": "FAIL\n"},
+              {"Action": "output", "Package": package, "Output": f"FAIL\t{package}\t0.100s\n"},
+              {"Action": "fail", "Package": package}]
+    return "".join(json.dumps(event) + "\n" for event in events)
 
 
 class Hang(BaseException):
@@ -283,7 +289,8 @@ class BuilderTest(unittest.TestCase):
         values.update({key.replace("_", "-"): value for key, value in override.items()})
         return [item for key, value in values.items() for item in ("--" + key, value)]
 
-    def build(self, output, scenario=None, extra_env=None, dockerfile_sha256=hashlib.sha256(DOCKERFILE).hexdigest(), **override):
+    def build(self, output, scenario=None, extra_env=None, dockerfile_sha256=hashlib.sha256(DOCKERFILE).hexdigest(),
+              flakes=(), **override):
         scenario = scenario if scenario is not None else {"stock": STOCK, "patched": PATCHED}
         calls = os.path.join(self.tmp.name, "calls-%d.jsonl" % self.count)
         env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_DOCKER_LOG": calls,
@@ -292,6 +299,7 @@ class BuilderTest(unittest.TestCase):
         with mock.patch.object(bc, "OFFICIAL_URL", "file://" + self.fx.upstream), \
                 mock.patch.object(bc, "FORK_URL", "file://" + self.fx.fork), \
                 mock.patch.object(bc, "UPSTREAM_DOCKERFILE_SHA256", dockerfile_sha256), \
+                mock.patch.object(bc, "KNOWN_FLAKES", flakes), \
                 mock.patch.dict(os.environ, env), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = bc.main(self.argv(output, **override))
@@ -533,49 +541,88 @@ class BuilderTest(unittest.TestCase):
         self.assertIn("amd64", result["reason"])
 
     def test_known_flake_gets_one_full_repeat_that_must_pass(self):
-        flaky = dict(STOCK, go_test=1, go_test_log=go_test_log(TUNNEL_FLAKE))
+        flaky = dict(STOCK, go_test=1, go_test_log=testdata("tunnel-flake.jsonl"))
+        # The fixture repository has no tunnel test, so the entry is pinned to a fixture file instead.
+        pinned = (dict(bc.KNOWN_FLAKES[0], sources={"other.txt": self.fx.git("rev-parse", "v1.1.0:other.txt")}),)
+        moved = (dict(bc.KNOWN_FLAKES[0], sources={"other.txt": self.fx.git("rev-parse", "v1.0.0:other.txt")}),)
         cases = {
-            "repeat passes": (dict(flaky, retry_go_test=0), "candidate", 1),
-            "repeat fails": (dict(flaky, retry_go_test=1), "stock-failed", 1),
-            "another test also failed": (dict(flaky, retry_go_test=0, go_test_log=go_test_log(
-                TUNNEL_FLAKE, (MODULE + "/internal/api", "TestServerRoutes", "    routes_test.go:9: boom\n"))), "stock-failed", 0),
+            "repeat passes": (dict(flaky, retry_go_test=0), pinned, "candidate", 1),
+            "repeat fails": (dict(flaky, retry_go_test=1), pinned, "stock-failed", 1),
+            "another test also failed": (dict(flaky, retry_go_test=0, go_test_log=flaky["go_test_log"] + go_test_log(
+                MODULE + "/internal/config", "TestLoad", "    load_test.go:3: boom\n")), pinned, "stock-failed", 0),
+            "flaky test changed since it was reproduced": (dict(flaky, retry_go_test=0), moved, "stock-failed", 0),
         }
-        for name, (stock, status, repeats) in cases.items():
+        for name, (stock, flakes, status, repeats) in cases.items():
             with self.subTest(name):
                 out = self.output()
-                code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED})
+                code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED}, flakes=flakes)
                 self.assert_status(code, result, status)
                 self.assertEqual(sum(1 for call in docker if "retest-result" in call), repeats)
                 with open(os.path.join(out, "stock", "go-test.log")) as handle:
                     self.assertEqual(handle.read(), stock["go_test_log"])
 
 
-class KnownFlakeTest(unittest.TestCase):
-    def test_only_reproduced_upstream_flakes_allow_a_repeat(self):
-        flakes, reason = bc.known_flakes_only(go_test_log(TUNNEL_FLAKE, AISTUDIO_FLAKE), 1)
-        self.assertEqual((sorted(flakes), reason), (sorted([TUNNEL_FLAKE[1], AISTUDIO_FLAKE[1]]), None))
+def edit(text, old, new):
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
 
-        config = MODULE + "/internal/config"
-        refused = {
-            "same test, different failure": (go_test_log((TUNNEL_FLAKE[0], TUNNEL_FLAKE[1],
-                '    server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[{"uuid":"srv-b1"}]}\n')), 1),
-            "another test also failed": (go_test_log(TUNNEL_FLAKE, (config, "TestLoad", "    load_test.go:3: boom\n")), 1),
-            "a package failed to build": (go_test_log(TUNNEL_FLAKE, extra=[{"ImportPath": config, "Action": "build-fail"}]), 1),
-            "a package failed outside any test": (go_test_log(TUNNEL_FLAKE, extra=[{"Action": "fail", "Package": config}]), 1),
-            "a subtest that never flaked": (go_test_log((AISTUDIO_FLAKE[0], AISTUDIO_TEST + "/http_resp", AISTUDIO_FLAKE[2])), 1),
-            "the flake's parent failed on its own": (go_test_log(AISTUDIO_FLAKE, parent_output="    aistudio_executor_test.go:700: setup broke\n"), 1),
-            "the flake panicked": (go_test_log((TUNNEL_FLAKE[0], TUNNEL_FLAKE[1], TUNNEL_FLAKE[2] + "panic: send on closed channel\n")), 1),
-            "the package crashed outside the flake": (go_test_log(TUNNEL_FLAKE, extra=[
-                {"Action": "output", "Package": TUNNEL_FLAKE[0], "Output": "fatal error: concurrent map writes\n"}]), 1),
-            "output that is not a test event": (go_test_log(TUNNEL_FLAKE) + "go: inconsistent vendoring\n", 1),
-            "the suite timed out": (go_test_log(TUNNEL_FLAKE), 124),
-            "no test failed": (go_test_log(), 1),
+
+def add_after(text, needle, event):
+    lines = text.splitlines(keepends=True)
+    index = [i for i, line in enumerate(lines) if needle in line]
+    assert len(index) == 1, needle
+    return "".join(lines[:index[0] + 1] + [json.dumps(event) + "\n"] + lines[index[0] + 1:])
+
+
+class KnownFlakeTest(unittest.TestCase):
+    def test_reproduced_upstream_flakes_get_a_repeat(self):
+        tunnel, aistudio = testdata("tunnel-flake.jsonl"), testdata("aistudio-flake.jsonl")
+        cases = {
+            "tunnel flake on stock": (tunnel, "stock", [TUNNEL_TEST]),
+            "tunnel flake on the patched build": (tunnel, "patched", [TUNNEL_TEST]),
+            "both flakes on stock": (tunnel + aistudio, "stock", sorted([TUNNEL_TEST, AISTUDIO_TEST + "/stream_end"])),
         }
-        for name, (log, code) in refused.items():
+        for name, (log, lane, expected) in cases.items():
             with self.subTest(name):
-                flakes, reason = bc.known_flakes_only(log, code)
+                self.assertEqual(bc.known_flakes_only(log, 1, lane, V8_1_20_SOURCES), (expected, None))
+
+    def test_other_go_test_failures_get_no_repeat(self):
+        tunnel, aistudio = testdata("tunnel-flake.jsonl"), testdata("aistudio-flake.jsonl")
+        api = MODULE + "/internal/api"
+        moved = dict(V8_1_20_SOURCES, **{"internal/wstunnel/handler.go": "0" * 40})
+        cases = {
+            "cleanup error in the flaky test": (testdata("toy-cleanup.jsonl"), 1, "stock", V8_1_20_SOURCES, "other than its known failure"),
+            "log line in the flaky test": (testdata("toy-log.jsonl"), 1, "stock", V8_1_20_SOURCES, "other than its known failure"),
+            "another test exits the test binary": (testdata("toy-exit.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
+            "another test panics": (testdata("toy-panic.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
+            "another test times out": (testdata("toy-hang.jsonl"), 1, "stock", V8_1_20_SOURCES, "no single result"),
+            "the package prints its own failure": (testdata("toy-testmain.jsonl"), 1, "stock", V8_1_20_SOURCES, "outside its tests"),
+            "AIStudio flake on the patched build": (aistudio, 1, "patched", V8_1_20_SOURCES, "without a known flake for the patched lane"),
+            "tunnel code changed since the flake was reproduced": (tunnel, 1, "stock", moved, "without a known flake for the stock lane"),
+            "same test, different failure": (edit(tunnel, '\\"servers\\":[]', '\\"servers\\":[{\\"uuid\\":\\"srv-b1\\"}]'),
+                                             1, "stock", V8_1_20_SOURCES, "other than its known failure"),
+            "another test also failed": (tunnel + go_test_log(MODULE + "/internal/config", "TestLoad", "    load_test.go:3: boom\n"),
+                                         1, "stock", V8_1_20_SOURCES, "without a known flake"),
+            "a subtest that never flaked": (aistudio.replace("/stream_end", "/stream_start"), 1, "stock", V8_1_20_SOURCES,
+                                            "without a known flake"),
+            "the flake's parent failed on its own": (add_after(aistudio, '"Output":"=== RUN   ' + AISTUDIO_TEST + '\\n"', {
+                "Action": "output", "Package": MODULE + "/internal/runtime/executor", "Test": AISTUDIO_TEST,
+                "Output": "    aistudio_executor_test.go:700: setup broke\n"}), 1, "stock", V8_1_20_SOURCES, "its own output"),
+            "the package passes despite the failed test": (edit(tunnel, f'"Action":"fail","Package":"{api}","Elapsed"',
+                                                                f'"Action":"pass","Package":"{api}","Elapsed"'),
+                                                           1, "stock", V8_1_20_SOURCES, "passed with a failed test"),
+            "a package failed to build": (tunnel + json.dumps({"ImportPath": MODULE + "/internal/config", "Action": "build-fail"}) + "\n",
+                                          1, "stock", V8_1_20_SOURCES, "not a test event"),
+            "output that is not a test event": (tunnel + "go: inconsistent vendoring\n", 1, "stock", V8_1_20_SOURCES, "not a test event"),
+            "the suite timed out": (tunnel, 124, "stock", V8_1_20_SOURCES, "timed out"),
+            "no test failed": (json.dumps({"Action": "start", "Package": api}) + "\n" + json.dumps({"Action": "pass", "Package": api}),
+                               1, "stock", V8_1_20_SOURCES, "without a failed test"),
+        }
+        for name, (log, code, lane, sources, needle) in cases.items():
+            with self.subTest(name):
+                flakes, reason = bc.known_flakes_only(log, code, lane, sources)
                 self.assertIsNone(flakes)
-                self.assertTrue(reason)
+                self.assertIn(needle, reason)
 
 
 if __name__ == "__main__":

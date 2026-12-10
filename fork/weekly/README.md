@@ -157,33 +157,50 @@ commit and tree.
 ## Known upstream flakes
 
 `KNOWN_FLAKES` in `build_candidate.py` lists upstream tests that failed
-intermittently on unchanged official v8.1.20, each with the failure message it
-showed. When a lane's `go test` exits 1 and every failed test is one of them
-with that message, the builder runs `go test -json ./...` once more in full in
-a fresh container (`retest` in `lane.Dockerfile`). The lane passes only if
-that repeat passes. The binary and contract result stay those of the first
-run.
+intermittently on unchanged official v8.1.20, each with the exact failure line
+it showed. When a lane's `go test` exits 1 and every failed test is one of
+them, the builder runs `go test -json ./...` once more in full in a fresh
+container (`retest` in `lane.Dockerfile`). The lane passes only if that repeat
+passes. The binary and contract result stay those of the first run, and the
+first run's log is kept.
 
-There is no repeat when any other test fails, when the listed test fails
-with another message, when a parent test reports its own failure, when a
-package fails outside a test, on a build or setup failure, on a panic, fatal
-error, data race or timeout, on output that is not a `go test -json` event, or
-when `go test` exits with anything other than 1. A failing repeat gets no
-further repeat. Tests are never skipped.
+An entry applies only in the lanes it lists and only while the files it lists
+still have the Git blobs it was reproduced with. A change to the test or to
+the code it exercises turns the entry off until someone reproduces the flake
+again on the new code.
 
-| Package | Test | Failure | Repeats on v8.1.20 |
-| --- | --- | --- | --- |
-| `internal/api` | `TestServerWebsocketTunnel_EndToEndAndTenantIsolation` | `unexpected initial server_list: {"type":"server_list","servers":[]}` | 16 of 300 failed |
-| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | `timed out waiting for conductor result` | 12 of 100 failed |
+There is no repeat unless the `go test -json` log is complete and consistent:
+every event is a Go test event, every test that started has exactly one
+result, every package has exactly one result, and a package fails exactly when
+one of its tests fails. A test that crashed, called `os.Exit`, panicked or hit
+the timeout has no result, so any of these blocks the repeat, in any test. The
+failed entry may print only Go status lines (`=== RUN`, `--- FAIL`), its exact
+failure line once and the server request log lines the entry lists. Its parent
+test may print only status lines, and its package only `FAIL` lines and the
+entry's server log lines. Any other failed test, extra line, build failure or
+exit code other than 1 means no repeat. A failing repeat gets no further
+repeat. Tests are never skipped.
+
+| Package | Test | Lanes | Failure | Repeats on v8.1.20 |
+| --- | --- | --- | --- | --- |
+| `internal/api` | `TestServerWebsocketTunnel_EndToEndAndTenantIsolation` | stock, patched | `server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}` | 16 of 300 and 4 of 200 failed |
+| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | stock | `aistudio_executor_test.go:804: timed out waiting for conductor result` | 12 of 100 and 9 of 100 failed |
 
 The tunnel test dials two servers and then a client, and expects the
 client's first snapshot to list `srv-a1`. The hub registers a peer only after
 the websocket upgrade has answered (`internal/wstunnel/handler.go`), so the
-client can connect before the server is registered. The AIStudio test waits
-at most 3 seconds for the conductor result
+client can connect before the server is registered. Its real failures also
+carry the proxy's request log lines for the five `/v1/tunnel` connections the
+test makes, so the entry allows exactly those five lines. The AIStudio test
+waits at most 3 seconds for the conductor result
 (`assertMalformedFunctionCallConductorResultUncooled`), which a loaded machine
-can miss. Add a test to the list only after reproducing it on an unchanged
-official release, with its exact message.
+can miss. It gets no repeat in the patched lane, because the patch changes how
+the conductor records the result that the test waits for.
+
+Add a test to the list only after reproducing it on an unchanged official
+release, with its exact line, any log lines its failures carry and the blobs
+of the files it depends on. `testdata/` holds captured `go test -json` output
+for the two real failures and for crashes next to them.
 
 ## Known causes of failure
 

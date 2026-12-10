@@ -1,0 +1,10 @@
+{"Time":"2026-12-10T21:47:45.474852946+01:00","Action":"start","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api"}
+{"Time":"2026-12-10T21:47:45.484096774+01:00","Action":"run","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation"}
+{"Time":"2026-12-10T21:47:45.484129101+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"=== RUN   TestServerWebsocketTunnel_EndToEndAndTenantIsolation\n"}
+{"Time":"2026-12-10T21:47:45.485604561+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"    server_tunnel_test.go:158: unexpected initial server_list: {\"type\":\"server_list\",\"servers\":[]}\n"}
+{"Time":"2026-12-10T21:47:45.485656178+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"--- FAIL: TestServerWebsocketTunnel_EndToEndAndTenantIsolation (0.00s)\n"}
+{"Time":"2026-12-10T21:47:45.485659781+01:00","Action":"fail","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Elapsed":0}
+{"Time":"2026-12-10T21:47:45.485664049+01:00","Action":"run","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther"}
+{"Time":"2026-12-10T21:47:45.48566662+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther","Output":"=== RUN   TestZOther\n"}
+{"Time":"2026-12-10T21:47:45.490622365+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Output":"FAIL\tgithub.com/router-for-me/CLIProxyAPI/v8/internal/api\t0.015s\n"}
+{"Time":"2026-12-10T21:47:45.490660315+01:00","Action":"fail","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Elapsed":0.016}
