@@ -48,10 +48,15 @@ this network as an internal bridge network with the isolated IPv4 gateway mode
 and no containers attached. Before each `go test` run it also runs
 `netcheck.py` in a container on the network, with the same image and options
 as the tests. That check must find an IPv4 network on a non-loopback interface
-and no default route, no IPv6 address, no DNS answer for a public name, no TCP
-connection to public addresses, no answer from the network's gateway address
-and no other host in the neighbor table. When any of this fails, the run stops
-with `error` and runs no tests.
+and no route through a gateway, no IPv6 address, no DNS answer for a public
+name, no TCP connection to public addresses and no other host in the neighbor
+table. It also connects to the first address of the network that is not the
+container's own, where a gateway would sit, and fails when anything there
+accepts or refuses the connection. With the isolated gateway mode Docker gives
+the only container the network's first address, so the check reads the
+container's own address and skips it. A file under `/proc` that it cannot read
+or parse, or an interface whose address it cannot read, also fails the check.
+When any of this fails, the run stops with `error` and runs no tests.
 
 ## Usage
 

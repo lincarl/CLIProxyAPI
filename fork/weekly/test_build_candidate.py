@@ -4,6 +4,8 @@ import io
 import json
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_candidate as bc  # noqa: E402
+import netcheck  # noqa: E402
 
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import gzip, hashlib, io, json, os, sys, tarfile
@@ -856,27 +859,112 @@ class KnownFlakeTest(unittest.TestCase):
                 self.assertIn(needle, reason)
 
 
+ROUTE_HEADER = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+ARP_HEADER = "IP address       HW type     Flags       HW address            Mask     Device\n"
+
+
+def route_line(iface, destination, gateway, mask):
+    def proc(address):
+        return "%08X" % struct.unpack("<I", socket.inet_aton(address))[0]
+
+    return f"{iface}\t{proc(destination)}\t{proc(gateway)}\t0001\t0\t0\t0\t{proc(mask)}\t0\t0\t0\n"
+
+
+class Container:
+    """What a container on the test network shows netcheck.py: its /proc files, its interface
+    address and how the kernel answers a TCP connect. Like Linux, the container's own address
+    refuses a port without a listener, other on-link addresses get no ARP reply and other
+    networks have no route, unless answers says otherwise."""
+
+    def __init__(self, address):
+        self.files = {"/proc/net/route": ROUTE_HEADER + route_line("eth0", "172.20.0.0", "0.0.0.0", "255.255.0.0"),
+                      "/proc/net/if_inet6": "00000000000000000000000000000001 01 80 10 80       lo\n",
+                      "/proc/net/ipv6_route": "", "/proc/net/arp": ARP_HEADER}
+        self.addresses = {"eth0": address}
+        self.answers, self.resolved, self.probed = {}, False, []
+
+    def read(self, path):
+        content = self.files[path]
+        if isinstance(content, OSError):
+            raise content
+        return content
+
+    def connect(self, host, port, timeout):
+        self.probed.append(f"{host}:{port}")
+        if f"{host}:{port}" in self.answers:
+            return self.answers[f"{host}:{port}"]
+        if host in self.addresses.values():
+            return "ECONNREFUSED"
+        return "EHOSTUNREACH" if host.startswith("172.20.") else "ENETUNREACH"
+
+    def problems(self):
+        observed = netcheck.observe(read=self.read, address_of=self.addresses.get, connect=self.connect,
+                                    resolves=lambda name, timeout: self.resolved)
+        return netcheck.problems(**observed)
+
+
+def container(address="172.20.0.1", files=None, addresses=None, answers=None, resolved=False):
+    box = Container(address)
+    box.files.update(files or {})
+    box.addresses.update(addresses or {})
+    box.answers.update(answers or {})
+    box.resolved = resolved
+    return box
+
+
 class NetworkCheckTest(unittest.TestCase):
-    def test_only_a_network_with_no_way_out_counts_as_isolated(self):
-        import netcheck
-        isolated = {"routes": [("eth0", "172.30.0.0", "0.0.0.0", "255.255.0.0")], "ipv6": [], "ipv6_defaults": [],
-                    "resolved": False, "public": {"1.1.1.1:443": "ENETUNREACH"}, "gateways": {"172.30.0.1:9": "EHOSTUNREACH"},
-                    "neighbors": []}
-        self.assertEqual(netcheck.problems(**isolated), [])
+    def test_isolated_network_passes_and_the_gateway_probe_skips_the_containers_own_address(self):
         cases = {
-            "only loopback, which the WebRTC tests cannot use": ({"routes": []}, "WebRTC"),
-            "a default route": ({"routes": isolated["routes"] + [("eth0", "0.0.0.0", "172.30.0.1", "0.0.0.0")]}, "default IPv4 route"),
-            "an IPv6 address": ({"ipv6": ["eth0"]}, "IPv6 address on eth0"),
-            "a DNS answer": ({"resolved": True}, "DNS answers"),
-            "a public connection": ({"public": {"1.1.1.1:443": "connected"}}, "reached 1.1.1.1:443"),
-            "the host answers on the gateway address": ({"gateways": {"172.30.0.1:9": "ECONNREFUSED"}}, "gateway address"),
-            "another host answers": ({"neighbors": [("172.30.0.7", "eth0")]}, "neighbor 172.30.0.7"),
+            # Docker 28+ gives the only container the network's first address when the gateway mode is isolated.
+            "container holds the first address": (container("172.20.0.1"), "172.20.0.2:9"),
+            "container holds a later address": (container("172.20.0.2"), "172.20.0.1:9"),
+            "kernel without IPv6": (container(files={"/proc/net/if_inet6": FileNotFoundError(2, "missing"),
+                                                     "/proc/net/ipv6_route": FileNotFoundError(2, "missing")}), "172.20.0.2:9"),
         }
-        for name, (change, needle) in cases.items():
+        for name, (box, target) in cases.items():
             with self.subTest(name):
-                found = netcheck.problems(**dict(isolated, **change))
-                self.assertEqual(len(found), 1, found)
-                self.assertIn(needle, found[0])
+                self.assertEqual(box.problems(), [])
+                self.assertEqual([p for p in box.probed if p.startswith("172.20.")], [target])
+
+    def test_any_way_out_or_anything_it_cannot_check_fails(self):
+        routes = ROUTE_HEADER + route_line("eth0", "172.20.0.0", "0.0.0.0", "255.255.0.0")
+        cases = {
+            "route table unreadable": (container(files={"/proc/net/route": PermissionError(13, "denied")}),
+                                       "cannot read /proc/net/route"),
+            "route table missing": (container(files={"/proc/net/route": FileNotFoundError(2, "missing")}),
+                                    "cannot read /proc/net/route"),
+            "neighbor table unreadable": (container(files={"/proc/net/arp": PermissionError(13, "denied")}),
+                                          "cannot read /proc/net/arp"),
+            "route line that does not parse": (container(files={"/proc/net/route": routes + "eth0\tZZ\n"}), "cannot parse"),
+            "route whose mask does not fit its destination": (container(files={"/proc/net/route": routes + route_line(
+                "eth0", "10.0.0.5", "0.0.0.0", "255.0.0.0")}), "cannot parse"),
+            "default route": (container(files={"/proc/net/route": routes + route_line(
+                "eth0", "0.0.0.0", "172.20.0.254", "0.0.0.0")}), "default IPv4 route on eth0 via 172.20.0.254"),
+            "route to another network through a gateway": (container(files={"/proc/net/route": routes + route_line(
+                "eth0", "10.0.0.0", "172.20.0.254", "255.0.0.0")}), "route to 10.0.0.0/255.0.0.0"),
+            "only loopback, which the WebRTC tests cannot use": (container(files={"/proc/net/route": ROUTE_HEADER}), "WebRTC"),
+            "interface address cannot be read": (container(addresses={"eth0": None}), "cannot read the IPv4 address of eth0"),
+            "a peer refuses on the would-be gateway address": (container(answers={"172.20.0.2:9": "ECONNREFUSED"}),
+                                                               "172.20.0.2 on eth0 answers (ECONNREFUSED)"),
+            "the host refuses on the gateway address": (container("172.20.0.2", answers={"172.20.0.1:9": "ECONNREFUSED"}),
+                                                        "172.20.0.1 on eth0 answers (ECONNREFUSED)"),
+            "a peer accepts on the would-be gateway address": (container(answers={"172.20.0.2:9": "connected"}),
+                                                               "172.20.0.2 on eth0 answers (connected)"),
+            "network with no address but its own": (container(files={"/proc/net/route": ROUTE_HEADER + route_line(
+                "eth0", "172.20.0.1", "0.0.0.0", "255.255.255.255")}), "other than its own"),
+            "another host in the neighbor table": (container(files={"/proc/net/arp": ARP_HEADER + (
+                "172.20.0.9       0x1         0x2         02:42:ac:14:00:09     *        eth0\n")}), "neighbor 172.20.0.9"),
+            "an IPv6 address": (container(files={"/proc/net/if_inet6": "fe800000000000000000000000000001 02 40 20 80 eth0\n"}),
+                                "IPv6 address on eth0"),
+            "a default IPv6 route": (container(files={"/proc/net/ipv6_route": (
+                "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+                "fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n")}), "default IPv6 route on eth0"),
+            "a DNS answer": (container(resolved=True), "DNS answers"),
+            "a public connection": (container(answers={"1.1.1.1:443": "connected"}), "reached 1.1.1.1:443"),
+        }
+        for name, (box, needle) in cases.items():
+            with self.subTest(name):
+                self.assertIn(needle, " | ".join(box.problems()))
 
 
 if __name__ == "__main__":
