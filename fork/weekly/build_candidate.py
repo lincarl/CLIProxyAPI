@@ -53,17 +53,44 @@ SOONEST_CHECKS = (
 )
 
 GO_MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
-# Upstream tests reproduced as intermittent on an unchanged official release, with
-# the failure each one shows then. When every failure of a go test run is one of
-# these, the suite runs once more in full. README.md gives the evidence.
-KNOWN_FLAKES = {
-    (GO_MODULE + "/internal/api", "TestServerWebsocketTunnel_EndToEndAndTenantIsolation"):
-        'unexpected initial server_list: {"type":"server_list","servers":[]}',
-    (GO_MODULE + "/internal/runtime/executor",
-     "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end"):
-        "timed out waiting for conductor result",
-}
-CRASH_MARKERS = ("DATA RACE", "test timed out", "[setup failed]", "[build failed]")
+
+
+def tunnel_request_log(level, status, query):
+    return re.compile(rf'time="[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}(?:Z|[+-][0-9]{{2}}:[0-9]{{2}})" '
+                      rf'level={level} msg="{status} \|\s+[0-9.]+(?:ns|µs|ms|s) \|\s+127\.0\.0\.1 \| GET\s+'
+                      rf'\\"/v1/tunnel\?{re.escape(query)}\\"" request_id=[0-9a-f-]+')
+
+
+# Upstream tests reproduced as intermittent on unchanged official v8.1.20. When every failure
+# of a go test run is one of these, the suite runs once more in full; README.md gives the
+# evidence. An entry applies only in the listed lanes and only while the listed files keep
+# the blobs it was reproduced with. A failing entry may print only Go status lines, its exact
+# line and, in its own output or its package's, the listed server log lines.
+KNOWN_FLAKES = (
+    {"package": GO_MODULE + "/internal/api", "test": "TestServerWebsocketTunnel_EndToEndAndTenantIsolation",
+     "line": 'server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}',
+     "logs": (tunnel_request_log("warning", 400, "role=server&uuid=srv-missing-type&name=ServerMissingType"),
+              tunnel_request_log("info", 200, "name=Server+A1&role=server&type=cpa-desktop&uuid=srv-a1"),
+              tunnel_request_log("info", 200, "name=Server+B1&role=server&type=cpa-cloud&uuid=srv-b1"),
+              tunnel_request_log("info", 200, "name=Client+A1&role=client&uuid=cli-a1"),
+              tunnel_request_log("info", 200, "name=Server+A2&role=server&type=build-runner&uuid=srv-a2")),
+     "lanes": ("stock", "patched"),
+     "sources": {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
+                 "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420"}},
+    # Stock only: the patch changes how the conductor records results, which is what this
+    # test waits for, so a patched failure here may be a regression and gets no repeat.
+    {"package": GO_MODULE + "/internal/runtime/executor",
+     "test": "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end",
+     "line": "aistudio_executor_test.go:804: timed out waiting for conductor result",
+     "logs": (),
+     "lanes": ("stock",),
+     "sources": {"internal/runtime/executor/aistudio_executor_test.go": "5334a6e2b0d922698033eceb723e26f5f0b4631b",
+                 "internal/runtime/executor/gemini_executor_test.go": "421864fbb6f0273931f22372052a9ea7c203b995"}},
+)
+GO_ACTIONS = {"start", "run", "pause", "cont", "pass", "fail", "skip", "output", "bench"}
+GO_RESULTS = {"pass", "fail", "skip"}
+GO_STATUS_RE = re.compile(r"\s*(?:=== (?:RUN|PAUSE|CONT|NAME) +(\S+)|--- (?:PASS|FAIL|SKIP): (\S+) \([0-9.]+s\))")
+GO_PACKAGE_FAIL_RE = re.compile(r"FAIL(?:\t(\S+)\t[0-9.]+s)?")
 
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
@@ -233,63 +260,93 @@ def read_lane(path):
                                    if line.strip()})}
 
 
-def known_flakes_only(log_text, code):
-    """Return (flaky test names, None) when every failure in a `go test -json` log is a
-    KNOWN_FLAKES failure, else (None, reason)."""
+def go_status(line, test):
+    match = GO_STATUS_RE.fullmatch(line)
+    return bool(match) and test in match.groups()
+
+
+def go_package_fail(line, package):
+    match = GO_PACKAGE_FAIL_RE.fullmatch(line)
+    return bool(match) and match.group(1) in (None, package)
+
+
+def known_flakes_only(log_text, code, lane, sources):
+    """Return (flaky test names, None) when a `go test -json` log shows a complete run in which
+    every failure is a KNOWN_FLAKES failure that applies to this lane and to the source blobs in
+    sources ({path: blob}), else (None, reason)."""
     if code != 1:
         return None, f"go test {describe(code)}"
-    failed_tests, failed_packages, outputs = set(), set(), {}
-    for line in log_text.splitlines():
+    flakes = {(f["package"], f["test"]): f for f in KNOWN_FLAKES
+              if lane in f["lanes"] and all(sources.get(p) == blob for p, blob in f["sources"].items())}
+    tests, packages, outputs = {}, {}, {}
+    for number, line in enumerate(log_text.splitlines(), 1):
         if not line.strip():
             continue
         try:
             event = json.loads(line)
         except ValueError:
             event = None
-        if not isinstance(event, dict):
-            return None, f"go test printed a line that is not a test event: {clip(repr(line), 200)}"
-        package, test, action = event.get("Package") or event.get("ImportPath"), event.get("Test"), event.get("Action")
-        if action == "build-fail" or event.get("FailedBuild"):
-            return None, f"{package} failed to build"
-        if action == "output":
-            outputs.setdefault((package, test), []).append(event.get("Output") or "")
-        elif action == "fail" and test:
-            failed_tests.add((package, test))
-        elif action == "fail":
-            failed_packages.add(package)
-    if not failed_tests:
+        if (not isinstance(event, dict) or event.get("Action") not in GO_ACTIONS or not isinstance(event.get("Package"), str)
+                or not isinstance(event.get("Test", ""), str) or not isinstance(event.get("Output", ""), str)):
+            return None, f"line {number} of the go test log is not a test event: {clip(repr(line), 200)}"
+        key = (event["Package"], event.get("Test"))
+        if event["Action"] == "output":
+            outputs.setdefault(key, []).append(event["Output"])
+        elif key[1] is None:
+            packages.setdefault(key[0], []).append(event["Action"])
+        else:
+            tests.setdefault(key, []).append(event["Action"])
+
+    for (package, test), actions in sorted(tests.items()):
+        if actions.count("run") != 1 or actions[0] != "run" or actions[-1] not in GO_RESULTS \
+                or sum(a in GO_RESULTS for a in actions) != 1:
+            return None, f"{test} in {package} has no single result; go test stopped while it ran or its events are inconsistent"
+    for package, actions in sorted(packages.items()):
+        if actions[0] != "start" or actions[-1] not in GO_RESULTS or sum(a in GO_RESULTS for a in actions) != 1:
+            return None, f"package {package} has no single result"
+    for package, test in sorted(set(tests) | set(outputs), key=lambda key: (key[0], key[1] or "")):
+        if package not in packages or (test is not None and (package, test) not in tests):
+            return None, f"go test reported {test or 'output'} in {package} outside a started test or package"
+    failed = {key for key, actions in tests.items() if actions[-1] == "fail"}
+    for package, actions in sorted(packages.items()):
+        if (actions[-1] == "fail") != any(p == package for p, _ in failed):
+            return None, f"package {package} {'failed outside any test' if actions[-1] == 'fail' else 'passed with a failed test'}"
+    if not failed:
         return None, "go test failed without a failed test"
-    known = {key for key in failed_tests if key in KNOWN_FLAKES}
 
-    def own_output(key):
-        return "".join(outputs.get(key, []))
-
-    def status_lines_only(key):
-        return all(line.startswith(("=== ", "--- ")) for line in own_output(key).splitlines() if line.strip())
-
-    unknown = sorted(f"{p} {t}" for p, t in failed_tests - known
-                     if not (status_lines_only((p, t)) and any(kp == p and kt.startswith(t + "/") for kp, kt in known)))
+    known = {key for key in failed if key in flakes}
+    parents = {(p, t) for p, t in failed - known if any(kp == p and kt.startswith(t + "/") for kp, kt in known)}
+    unknown = sorted(f"{p} {t}" for p, t in failed - known - parents)
     if unknown:
         more = f" and {len(unknown) - 10} more" if len(unknown) > 10 else ""
-        return None, f"failed tests {unknown[:10]}{more}"
-    bare = sorted(failed_packages - {p for p, _ in failed_tests})
-    if bare:
-        return None, f"packages failed outside any test {bare}"
+        return None, f"failed tests without a known flake for the {lane} lane: {clip(repr(unknown[:10]))}{more}"
+
+    def unexpected(lines, allowed):
+        return [line for line in (raw.rstrip("\n") for raw in lines) if line.strip() and not allowed(line)]
+
     for key in sorted(known):
-        if KNOWN_FLAKES[key] not in own_output(key):
-            return None, f"{key[1]} failed without its known flake failure"
-    for text in [own_output(key) for key in known] + [own_output((p, None)) for p in failed_packages]:
-        lines = [line.strip() for line in text.splitlines()]
-        crash = [line for line in lines if line.startswith(("panic:", "fatal error:")) or any(m in line for m in CRASH_MARKERS)]
-        if crash:
-            return None, f"go test output shows a crash or setup failure: {clip(repr(crash[:3]))}"
+        flake, lines = flakes[key], outputs.get(key, [])
+        extra = unexpected(lines, lambda line: go_status(line, key[1]) or line.strip() == flake["line"]
+                           or any(log.fullmatch(line) for log in flake["logs"]))
+        if extra or sum(line.strip() == flake["line"] for line in lines) != 1:
+            return None, f"{key[1]} failed with output other than its known failure: {clip(repr(extra[:3]))}"
+    for key in sorted(parents):
+        extra = unexpected(outputs.get(key, []), lambda line: go_status(line, key[1]))
+        if extra:
+            return None, f"{key[1]} failed with its own output: {clip(repr(extra[:3]))}"
+    for package in sorted({p for p, _ in failed}):
+        logs = [log for key in known if key[0] == package for log in flakes[key]["logs"]]
+        extra = unexpected(outputs.get((package, None), []),
+                           lambda line: go_package_fail(line, package) or any(log.fullmatch(line) for log in logs))
+        if extra:
+            return None, f"package {package} printed output outside its tests: {clip(repr(extra[:3]))}"
     return sorted(t for _, t in known), None
 
 
 def go_test_problem(lane):
     if lane["go_test"] == 0:
         return None
-    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"])
+    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"], lane["name"], lane["flake_sources"])
     if flakes is None:
         return f"go test ./... {describe(lane['go_test'])}: {reason}"
     if lane["go_test_retry"] != 0:
@@ -582,6 +639,10 @@ class Builder:
         proc = self.git("cat-file", "blob", blob, check=False)
         return self.must(proc, "git.log", f"reading {path} at {commit}", raw=True)
 
+    def blob_id(self, commit, path):
+        proc = self.git("rev-parse", "--verify", "--quiet", f"{commit}:{path}", check=False)
+        return proc.stdout.decode().strip() if proc.returncode == 0 else None
+
     def refuse_attributes(self, commit, label):
         # Git applies .gitattributes during git archive (export-ignore, export-subst, eol)
         # and cherry-pick (merge drivers), which would make the built tree differ from the
@@ -620,7 +681,10 @@ class Builder:
         dest = os.path.join(self.out, name)
         self.lane_build(context, "result", dest, commit, f"{name}-lane.log")
         lane = read_lane(dest)
-        flakes = known_flakes_only(lane["go_test_log"], lane["go_test"])[0] if lane["go_test"] else None
+        lane["name"] = name
+        lane["flake_sources"] = {path: self.blob_id(commit, path) for f in KNOWN_FLAKES for path in f["sources"]}
+        flakes = known_flakes_only(lane["go_test_log"], lane["go_test"], name, lane["flake_sources"])[0] \
+            if lane["go_test"] else None
         if flakes:
             print(f"== {name} lane: go test failed only with known upstream flakes {flakes}; "
                   "running the full suite once more", flush=True)

@@ -1,0 +1,14 @@
+{"Time":"2026-12-10T21:47:47.504211976+01:00","Action":"start","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api"}
+{"Time":"2026-12-10T21:47:47.513730391+01:00","Action":"run","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation"}
+{"Time":"2026-12-10T21:47:47.519485494+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"=== RUN   TestServerWebsocketTunnel_EndToEndAndTenantIsolation\n"}
+{"Time":"2026-12-10T21:47:47.519572779+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"    server_tunnel_test.go:158: unexpected initial server_list: {\"type\":\"server_list\",\"servers\":[]}\n"}
+{"Time":"2026-12-10T21:47:47.519591836+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Output":"--- FAIL: TestServerWebsocketTunnel_EndToEndAndTenantIsolation (0.00s)\n"}
+{"Time":"2026-12-10T21:47:47.519595531+01:00","Action":"fail","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestServerWebsocketTunnel_EndToEndAndTenantIsolation","Elapsed":0}
+{"Time":"2026-12-10T21:47:47.5196026+01:00","Action":"run","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther"}
+{"Time":"2026-12-10T21:47:47.519605772+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther","Output":"=== RUN   TestZOther\n"}
+{"Time":"2026-12-10T21:47:47.519610548+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther","Output":"--- PASS: TestZOther (0.00s)\n"}
+{"Time":"2026-12-10T21:47:47.519613141+01:00","Action":"pass","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Test":"TestZOther","Elapsed":0}
+{"Time":"2026-12-10T21:47:47.519616417+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Output":"FAIL\n"}
+{"Time":"2026-12-10T21:47:47.519618906+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Output":"goroutine leak: 1 tunnel reader still running\n"}
+{"Time":"2026-12-10T21:47:47.522528952+01:00","Action":"output","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Output":"FAIL\tgithub.com/router-for-me/CLIProxyAPI/v8/internal/api\t0.014s\n"}
+{"Time":"2026-12-10T21:47:47.522566935+01:00","Action":"fail","Package":"github.com/router-for-me/CLIProxyAPI/v8/internal/api","Elapsed":0.018}
