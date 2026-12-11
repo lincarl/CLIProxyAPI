@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestClaudeRefreshExpiryFromTokenResponse(t *testing.T) {
@@ -23,6 +25,7 @@ func TestClaudeRefreshExpiryFromTokenResponse(t *testing.T) {
 		{"integer overflow", `18446744073709551616`, ""},
 		{"absent", "", ""},
 		{"zero", `0`, ""},
+		{"null", `null`, ""},
 		{"negative", `-1`, ""},
 		{"fractional", `1.5`, ""},
 		{"object", `{"secret":"fixture"}`, ""},
@@ -78,6 +81,22 @@ func TestClaudeRefreshExpiryFromTokenResponse(t *testing.T) {
 				}
 				if td.RefreshTokenExpiresAt != wantDeadline {
 					t.Errorf("refresh deadline = %q, want %q", td.RefreshTokenExpiresAt, wantDeadline)
+				}
+				cfg := &config.Config{AuthDir: filepath.Dir(file)}
+				entry := &coreauth.Auth{ID: "claude.json", Provider: "claude", Metadata: map[string]any{"refresh_token": "previous-fixture"}}
+				const previousDeadline = "2002-03-04T05:06:07Z"
+				ApplyRefreshedExpiry(cfg, entry, "previous-fixture", &ClaudeTokenData{RefreshToken: "previous-fixture", RefreshTokenExpiresAt: previousDeadline})
+				if got := KnownRefreshExpiry(cfg.AuthDir, entry); got != previousDeadline {
+					t.Fatalf("previous provider deadline = %q", got)
+				}
+				ApplyRefreshedExpiry(cfg, entry, "previous-fixture", td)
+				entry.Metadata["refresh_token"] = td.RefreshToken
+				expected := wantDeadline
+				if tc.raw == "" {
+					expected = previousDeadline
+				}
+				if got := KnownRefreshExpiry(cfg.AuthDir, entry); got != expected {
+					t.Errorf("deadline after rotation = %q, want %q", got, expected)
 				}
 				if got := strings.Join(requests, "\n"); got != strings.Join([]string{"POST " + TokenURL, "GET " + ProfileURL, "GET " + RolesURL, "POST " + RefreshTokenURL, "GET " + ProfileURL}, "\n") {
 					t.Errorf("unexpected OAuth requests: %s", got)
