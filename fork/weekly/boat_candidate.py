@@ -225,6 +225,32 @@ def sha256(value):
     return value
 
 
+def collect_go_tests(boat, out, lane, commit, evidence):
+    first, repeat, flakes = evidence["exit"], evidence["repeat"], evidence["known_flakes"]
+    attempts = [("go-test", evidence)]
+    require(type(first) is int, f"invalid {lane} Go test exit")
+    if first == 0:
+        require(repeat is None and flakes == [], f"unexpected {lane} Go test repeat after a passing first run")
+    else:
+        allowed = {f["test"] for f in builder.KNOWN_FLAKES if lane in f["lanes"]
+                   and commit in f.get("commits", (commit,))}
+        require(first == 1 and isinstance(flakes, list) and flakes and all(name in allowed for name in flakes)
+                and isinstance(repeat, dict) and type(repeat.get("exit")) is int and repeat["exit"] == 0,
+                f"receipt lacks a passing approved repeat for {lane}")
+        attempts.append(("go-test-retry", repeat))
+    probes = evidence["network"]
+    require(isinstance(probes, list) and len(probes) == len(attempts)
+            and all(probe["isolated"] is True and probe["network"] == builder.TEST_NETWORK for probe in probes),
+            f"receipt lacks an isolated {lane} Go test probe for each attempt")
+    for label, attempt in attempts:
+        name = f"{lane}/{label}.exit"
+        boat.get(name, out / name, builder.READ_LIMITS["exit"])
+        require((out / name).read_bytes().strip() == str(attempt["exit"]).encode("ascii"),
+                f"{name} disagrees with receipt")
+        name = f"{lane}/{label}.log"
+        boat.get(name, out / name, builder.READ_LIMITS["go-test.log"], digest=sha256(attempt["log_sha256"]))
+
+
 def candidate(boat, out, pins, hashes):
     path = out / "boat-receipt.json"
     boat.get("receipt.json", path, JSON_LIMIT)
@@ -236,18 +262,8 @@ def candidate(boat, out, pins, hashes):
     record = receipt["archive"]
     require(record["file"] == archive and type(record["size"]) is int and 0 < record["size"] <= ARCHIVE_LIMIT,
             "unexpected candidate archive name or size")
-    for lane in ("stock", "patched"):
-        evidence = receipt["lanes"][lane]["go_test"]
-        probes = evidence["network"]
-        require(type(evidence["exit"]) is int and evidence["exit"] == 0
-                and isinstance(probes, list) and len(probes) == 1
-                and probes[0]["isolated"] is True and probes[0]["network"] == builder.TEST_NETWORK,
-                f"receipt lacks a passing first isolated {lane} Go test")
-        name = f"{lane}/go-test.exit"
-        boat.get(name, out / name, builder.READ_LIMITS["exit"])
-        require((out / name).read_bytes().strip() == b"0", f"{lane} Go test exit file disagrees with receipt")
-        name = f"{lane}/go-test.log"
-        boat.get(name, out / name, builder.READ_LIMITS["go-test.log"], digest=sha256(evidence["log_sha256"]))
+    for lane, tested_commit in (("stock", pins["upstream_commit"]), ("patched", commit)):
+        collect_go_tests(boat, out, lane, tested_commit, receipt["lanes"][lane]["go_test"])
     name = "patched/checked/tested/CLIProxyAPI"
     boat.get(name, out / name, builder.READ_LIMITS["binary"], digest=sha256(receipt["binary"]["sha256"]))
     boat.get(archive, out / archive, ARCHIVE_LIMIT, digest=sha256(record["sha256"]), size=record["size"])

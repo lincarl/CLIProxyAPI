@@ -240,9 +240,11 @@ The builder already checked at packaging time that the archive holds the
 tested binary, and the archive's digest binds those bytes, so the helper does
 not open the archive again.
 
-A build whose go tests passed only on the builder's known-flake repeat is
-refused, because the repeat rule cannot be checked again without the Git
-history. Build again into a new output folder instead.
+The Sunday build can accept one successful repeat approved by the pinned
+builder. For manual promotion, this helper requires a first-run pass in both
+lanes because the archived output lacks the Git history needed to check
+the repeat rule again. If a lane needed a repeat, build into a new output
+folder for manual promotion.
 
 To promote, pass the two SHA-256 values you recorded after the build. The
 helper checks `receipt.json` against its value before it uses it.
