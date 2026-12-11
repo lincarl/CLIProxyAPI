@@ -393,6 +393,10 @@ class PromoteTest(unittest.TestCase):
                 lambda env: [write(os.path.join(env.adapter, "sibling_helper.py"), ""),
                              write(os.path.join(env.adapter, "truenas_weekly_apps.py"), "import sibling_helper\n" + FAKE_UPDATER)],
                 "No module named 'sibling_helper'"),
+            "updater source larger than the read limit": (
+                lambda env: write(os.path.join(env.adapter, "cliproxyapi_claude_lane.py"),
+                                  FAKE_LANE + "\nrecord('truncated source ran')\n" + "#" * (16 << 20)),
+                "cliproxyapi_claude_lane.py is larger than"),
             "updater module lacks an entry point": (
                 break_adapter(FAKE_LANE.replace("def read_build_output(", "def other_parser(")), "lack read_build_output"),
         }

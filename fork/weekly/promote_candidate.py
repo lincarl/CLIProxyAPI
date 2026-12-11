@@ -88,9 +88,11 @@ def open_regular(root, name):
     return os.fdopen(fd, "rb")
 
 
-def read(root, name):
+def read(root, name, limit=16 << 20):
     with open_regular(root, name) as handle:
-        return handle.read(16 << 20)
+        data = handle.read(limit + 1)
+    require(len(data) <= limit, f"{name} is larger than {limit} bytes")
+    return data
 
 
 def digest(root, name, sink=None):
