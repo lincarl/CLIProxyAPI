@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -126,7 +127,7 @@ func TestCredentialListClaudeRefreshExpiryAfterLoad(t *testing.T) {
 				t.Fatalf("%s %s missing credential", label, route)
 			}
 			deadline, present := resp.Files[0]["refresh_token_expires_at"]
-			if present != (v8 && want != "") || present && deadline != want || strings.Contains(rec.Body.String(), "private-fixture-marker") {
+			if present != (v8 && want != "") || present && deadline != want || strings.Contains(rec.Body.String(), "private-fixture-marker") || strings.Contains(rec.Body.String(), claude.RefreshExpiryProofField) {
 				t.Errorf("%s %s unexpected deadline %v or secret in list", label, route, deadline)
 			}
 		}
@@ -149,6 +150,7 @@ func TestCredentialListClaudeRefreshExpiryAfterLoad(t *testing.T) {
 		{"original", "", "", fixtureDeadline},
 		{"edited date", "refresh_token_expires_at", "2031-01-02T01:04:05Z", ""},
 		{"replaced token", "refresh_token", "replacement", ""},
+		{"conflicting alias", "refreshToken", "different-token", ""},
 		{"disabled", "disabled", true, ""},
 		{"api key behind runtime oauth kind", "auth_kind", "apikey", ""},
 		{"setup token", "is_setup_token", true, ""},
@@ -185,4 +187,157 @@ func TestCredentialListClaudeRefreshExpiryAfterLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("restart after import", restarted, "")
+}
+
+func newExpiryFileHandler(t *testing.T, dir string) *Handler {
+	t.Helper()
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	manager := coreauth.NewManager(store, nil, nil)
+	if err := manager.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager)
+	h.tokenStore = store
+	return h
+}
+
+func saveExpiryLogin(t *testing.T, h *Handler, token, deadline string) {
+	t.Helper()
+	ts := &claude.ClaudeTokenStorage{AccessToken: "access-" + token, RefreshToken: token, RefreshTokenExpiresAt: deadline, Email: "fixture@example.invalid"}
+	_, err := h.saveTokenRecord(t.Context(), &coreauth.Auth{ID: "claude.json", FileName: "claude.json", Provider: "claude", Storage: ts, Metadata: map[string]any{"email": ts.Email, claude.RefreshExpiryField: deadline}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkListedExpiry(t *testing.T, h *Handler, deadline string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Set(ConfigV8ContextKey, true)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil)
+	h.ListAuthFiles(c)
+	var list struct {
+		Files []map[string]any `json:"files"`
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &list) != nil || len(list.Files) != 1 || list.Files[0]["name"] != "claude.json" {
+		t.Fatal("missing credential in v8 list")
+	}
+	got, ok := list.Files[0][claude.RefreshExpiryField]
+	if ok != (deadline != "") || ok && got != deadline {
+		t.Errorf("v8 deadline = %v, want %q", got, deadline)
+	}
+}
+
+func TestFailedClaudeCredentialMutationKeepsExpiry(t *testing.T) {
+	for _, method := range []string{http.MethodPatch, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			h := newExpiryFileHandler(t, dir)
+			saveExpiryLogin(t, h, "original", fixtureDeadline)
+			checkListedExpiry(t, h, fixtureDeadline)
+			path := filepath.Join(dir, "claude.json")
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the original file intact and force the replacement to fail on any filesystem, even as root.
+			if err := os.Rename(path, path+".original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			mutate := func(wantStatus int) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Set(ConfigV8ContextKey, true)
+				if method == http.MethodPatch {
+					c.Request = httptest.NewRequest(method, "/v8/management/credentials/fields", strings.NewReader(`{"name":"claude.json","refreshToken":"replacement","refresh_token_expires_at":"2031-02-03T02:05:06Z"}`))
+					h.PatchAuthFileFields(c)
+				} else {
+					c.Request = httptest.NewRequest(method, "/v8/management/credentials?name=claude.json", bytes.NewReader(original))
+					h.UploadAuthFileV8(c)
+				}
+				if rec.Code != wantStatus {
+					t.Errorf("%s returned HTTP %d, want %d", method, rec.Code, wantStatus)
+				}
+			}
+			mutate(http.StatusInternalServerError)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+			checkListedExpiry(t, h, fixtureDeadline)
+			checkListedExpiry(t, newExpiryFileHandler(t, dir), fixtureDeadline)
+			for range 2 {
+				mutate(http.StatusOK)
+				checkListedExpiry(t, h, "")
+				checkListedExpiry(t, newExpiryFileHandler(t, dir), "")
+			}
+		})
+	}
+}
+
+func TestClaudeSignedUploadCannotRestoreObservation(t *testing.T) {
+	dir := t.TempDir()
+	h := newExpiryFileHandler(t, dir)
+	saveExpiryLogin(t, h, "original", fixtureDeadline)
+	path := filepath.Join(dir, "claude.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var original map[string]any
+	if err := json.Unmarshal(data, &original); err != nil {
+		t.Fatal(err)
+	}
+	proof, ok := original[claude.RefreshExpiryProofField].(string)
+	if !ok || proof == "" {
+		t.Fatal("missing proof in signed fixture")
+	}
+	// Watch and restart use the last type in the object.
+	upload := append([]byte(`{"type":"xai",`), bytes.TrimPrefix(data, []byte("{"))...)
+	if err := h.writeAuthFileV8(t.Context(), "claude.json", upload); err != nil {
+		t.Fatal(err)
+	}
+	checkListedExpiry(t, h, "")
+	checkListedExpiry(t, newExpiryFileHandler(t, dir), "")
+	body, err := json.Marshal(map[string]string{"name": "claude.json", "label": "edited", claude.RefreshExpiryProofField: proof, claude.RefreshExpiryField: fixtureDeadline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Set(ConfigV8ContextKey, true)
+	c.Request = httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", bytes.NewReader(body))
+	h.PatchAuthFileFields(c)
+	if rec.Code != 200 {
+		t.Fatalf("PATCH status %d", rec.Code)
+	}
+	checkListedExpiry(t, h, "")
+	checkListedExpiry(t, newExpiryFileHandler(t, dir), "")
+}
+
+func TestDiscardedClaudeRefreshKeepsNewLoginExpiry(t *testing.T) {
+	dir := t.TempDir()
+	h := newExpiryFileHandler(t, dir)
+	saveExpiryLogin(t, h, "first-grant", fixtureDeadline)
+	base, _ := h.authManager.GetByID("claude.json")
+	const next = "2031-02-03T02:05:06Z"
+	saveExpiryLogin(t, h, "second-grant", next)
+	checkListedExpiry(t, h, next)
+	late := base.Clone()
+	claude.ApplyRefreshedExpiry(h.cfg, late, "first-grant", &claude.ClaudeTokenData{RefreshToken: "late-rotation", RefreshTokenExpiresAt: fixtureDeadline})
+	late.Metadata["refresh_token"] = "late-rotation"
+	current, err := h.authManager.UpdateRefreshedAuth(t.Context(), base, late)
+	if err != nil || current == nil || current.Metadata["refresh_token"] != "second-grant" {
+		t.Fatalf("expected the manager to discard the superseded refresh: %v", err)
+	}
+	checkListedExpiry(t, h, next)
+	checkListedExpiry(t, newExpiryFileHandler(t, dir), next)
 }
