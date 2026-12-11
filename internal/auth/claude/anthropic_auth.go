@@ -4,11 +4,14 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -152,11 +155,12 @@ func isClaudeRefreshRetryable(err error) bool {
 // tokenResponse represents the response structure from Anthropic's OAuth token endpoint.
 // It contains access token, refresh token, and associated user/organization information.
 type tokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	Organization struct {
+	AccessToken           string          `json:"access_token"`
+	RefreshToken          string          `json:"refresh_token"`
+	TokenType             string          `json:"token_type"`
+	ExpiresIn             int             `json:"expires_in"`
+	RefreshTokenExpiresIn refreshLifetime `json:"refresh_token_expires_in"`
+	Organization          struct {
 		UUID             string `json:"uuid"`
 		Name             string `json:"name"`
 		OrganizationType string `json:"organization_type"`
@@ -166,6 +170,30 @@ type tokenResponse struct {
 		UUID         string `json:"uuid"`
 		EmailAddress string `json:"email_address"`
 	} `json:"account"`
+}
+
+type refreshLifetime time.Duration
+
+func (l *refreshLifetime) UnmarshalJSON(raw []byte) error {
+	*l = 0
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = bytes.TrimLeft(raw[1:len(raw)-1], "0")
+	}
+	if len(raw) == 0 || len(raw) > len("9223372036") {
+		return nil
+	}
+	seconds, err := strconv.ParseUint(string(raw), 10, 64)
+	if err == nil && seconds <= math.MaxInt64/uint64(time.Second) {
+		*l = refreshLifetime(time.Duration(seconds) * time.Second)
+	}
+	return nil
+}
+
+func (l refreshLifetime) expiresAt(receivedAt time.Time) string {
+	if l <= 0 {
+		return ""
+	}
+	return receivedAt.UTC().Add(time.Duration(l)).Format(time.RFC3339Nano)
 }
 
 // authorizationCodeExchangeRequest is the authorization-code exchange body.
@@ -478,7 +506,7 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		return nil, errDeviceIDs
 	}
 
-	// Create token data.
+	receivedAt := time.Now()
 	tokenData := ClaudeTokenData{
 		AccessToken:      tokenResp.AccessToken,
 		RefreshToken:     tokenResp.RefreshToken,
@@ -488,8 +516,9 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		OrganizationName: tokenResp.Organization.Name,
 		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
 		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
-		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		Expire:           receivedAt.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
+	tokenData.RefreshTokenExpiresAt = tokenResp.RefreshTokenExpiresIn.expiresAt(receivedAt)
 
 	// Replay the native login companion lookups and let the profile response win
 	// where it carries identity the token response omitted.
@@ -633,6 +662,7 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
 	}
+	receivedAt := time.Now()
 	tokenData := &ClaudeTokenData{
 		AccessToken:      tokenResp.AccessToken,
 		RefreshToken:     tokenResp.RefreshToken,
@@ -642,8 +672,9 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 		OrganizationName: tokenResp.Organization.Name,
 		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
 		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
-		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		Expire:           receivedAt.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
+	tokenData.RefreshTokenExpiresAt = tokenResp.RefreshTokenExpiresIn.expiresAt(receivedAt)
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
 		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
@@ -691,6 +722,8 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		RateLimitTier:    strings.TrimSpace(bundle.TokenData.RateLimitTier),
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
+
+		RefreshTokenExpiresAt: bundle.TokenData.RefreshTokenExpiresAt,
 	}
 
 	return storage
