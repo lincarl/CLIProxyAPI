@@ -30,6 +30,7 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	if err != nil {
 		return nil, err
 	}
+	claudeauth.ApplyRefreshedExpiry(cfg, auth, refreshToken, td)
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)

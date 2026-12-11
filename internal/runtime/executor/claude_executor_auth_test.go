@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -479,4 +482,48 @@ func TestClaudeExecutorRefreshSyncsAndClearsPlanMetadata(t *testing.T) {
 			t.Fatalf("token response plan metadata was not applied: %#v", refreshed.Metadata)
 		}
 	})
+}
+
+func TestClaudeRefreshExpirySurvivesRotationAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	const name = "claude-fixture.json"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(`{"type":"claude","refresh_token":"previous","refresh_token_expires_at":"2028-01-01T00:00:00Z"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ input, output, deadline, want string }{
+		{"previous", "rotated", "", ""},
+		{"rotated", "another", "2028-03-01T00:00:00Z", "2028-03-01T00:00:00Z"},
+		{"another", "last", "", "2028-03-01T00:00:00Z"},
+	} {
+		records, err := store.List(t.Context())
+		if err != nil || len(records) != 1 {
+			t.Fatalf("load: %v", err)
+		}
+		executor := NewClaudeExecutor(&config.Config{AuthDir: dir})
+		executor.oauthTokenRefresher = func(_ context.Context, _ *cliproxyauth.Auth, token string) (*claudeauth.ClaudeTokenData, error) {
+			if token != step.input {
+				t.Fatalf("unexpected refresh token")
+			}
+			return &claudeauth.ClaudeTokenData{AccessToken: "fixture", RefreshToken: step.output, RefreshTokenExpiresAt: step.deadline}, nil
+		}
+		result, err := executor.Refresh(t.Context(), records[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Save(t.Context(), result); err != nil {
+			t.Fatal(err)
+		}
+		reopened := sdkauth.NewFileTokenStore()
+		reopened.SetBaseDir(dir)
+		records, err = reopened.List(t.Context())
+		if err != nil || len(records) != 1 {
+			t.Fatalf("reopen: %v", err)
+		}
+		got, present := records[0].Metadata["refresh_token_expires_at"]
+		if records[0].Metadata["refresh_token"] != step.output || present != (step.want != "") || present && got != step.want {
+			t.Errorf("refresh lost rotation or deadline, got deadline %v, want %s", records[0].Metadata["refresh_token_expires_at"], step.want)
+		}
+	}
 }

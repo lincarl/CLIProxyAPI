@@ -322,10 +322,44 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		v8 := c.GetBool(ConfigV8ContextKey)
+		wasClaude := v8 && (strings.EqualFold(strings.TrimSpace(current.Provider), "claude") || strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude"))
+		tokenEdit, typeEdited := false, false
+		if v8 {
+			fields := len(req)
+			for key := range req {
+				root, _, nested := strings.Cut(key, ".")
+				switch coreauth.CanonicalCredentialMetadataKey(strings.TrimSpace(root)) {
+				case claudeauth.RefreshExpiryField:
+					if wasClaude {
+						delete(req, key)
+					}
+				case "refresh_token", "refreshToken":
+					tokenEdit = wasClaude
+				case "type":
+					typeEdited = !nested
+				}
+			}
+			if len(req) != fields {
+				patch, errPatch = sdkAuth.ParseCredentialFieldPatch(req)
+				if errPatch != nil {
+					return errPatch
+				}
+			}
+		}
 		patch.Apply(current)
 		current.UpdatedAt = time.Now()
+		changedClaudeProvider := typeEdited && wasClaude != strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude")
+		if tokenEdit || changedClaudeProvider {
+			claudeauth.SetRefreshExpiry(current, "")
+			_ = claudeauth.ForgetRefreshExpiry(h.currentHandlerAuthDir(), current.ID)
+		}
 		return nil
 	})
+	if errPatch != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
+		return
+	}
 	if errModify != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
@@ -655,6 +689,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 		if errSave != nil {
 			return savedPath, errSave
 		}
+	}
+	if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok {
+		ts.RecordLoginRefreshExpiry(h.currentHandlerAuthDir(), record.ID)
 	}
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {

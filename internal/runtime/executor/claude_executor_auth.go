@@ -36,26 +36,7 @@ func isClaudeSetupToken(auth *cliproxyauth.Auth, apiKey string) bool {
 	if !isClaudeOAuthToken(apiKey) || auth == nil {
 		return false
 	}
-	if skip, _ := auth.Metadata["skip_account_profile"].(bool); skip {
-		return true
-	}
-	if isSetup, _ := auth.Metadata["is_setup_token"].(bool); isSetup {
-		return true
-	}
-	if isSetup, _ := auth.Metadata["setup_token"].(bool); isSetup {
-		return true
-	}
-	if kind := strings.ToLower(auth.Attributes["auth_kind"]); kind == "setup_token" || kind == "setup-token" {
-		return true
-	}
-	scopes := strings.ToLower(claudeauth.ReadMetadataString(&auth.Metadata, "scopes"))
-	if scopes == "" {
-		scopes = strings.ToLower(claudeauth.ReadMetadataString(&auth.Metadata, "scope"))
-	}
-	if scopes != "" && !strings.Contains(scopes, "user:profile") && !strings.Contains(scopes, "user:office") {
-		return true
-	}
-	return false
+	return claudeauth.HasSetupTokenMetadata(auth)
 }
 
 func isClaudeOAuthScope403(err error) bool {

@@ -302,16 +302,17 @@ func TestSaveTokenRecord_ClaudeReloginDoesNotRestoreStalePlanMetadata(t *testing
 	filePath := filepath.Join(authDir, fileName)
 
 	existing := map[string]any{
-		"type":              "claude",
-		"email":             "relogin@example.com",
-		"organization_uuid": "org-a",
-		"account_uuid":      "acc-a",
-		"access_token":      "old-token",
-		"refresh_token":     "old-refresh",
-		"organization_type": "claude_max",
-		"rate_limit_tier":   "default_claude_max_20x",
-		"prefix":            "team",
-		"note":              "keep-me",
+		"type":                     "claude",
+		"email":                    "relogin@example.com",
+		"organization_uuid":        "org-a",
+		"account_uuid":             "acc-a",
+		"access_token":             "old-token",
+		"refresh_token":            "old-refresh",
+		"refresh_token_expires_at": "2028-01-01T00:00:00Z",
+		"organization_type":        "claude_max",
+		"rate_limit_tier":          "default_claude_max_20x",
+		"prefix":                   "team",
+		"note":                     "keep-me",
 	}
 	rawExisting, errMarshal := json.Marshal(existing)
 	if errMarshal != nil {
@@ -358,6 +359,9 @@ func TestSaveTokenRecord_ClaudeReloginDoesNotRestoreStalePlanMetadata(t *testing
 	var saved map[string]any
 	if errUnmarshal := json.Unmarshal(savedRaw, &saved); errUnmarshal != nil {
 		t.Fatalf("Unmarshal() error = %v", errUnmarshal)
+	}
+	if _, exists := saved["refresh_token_expires_at"]; exists {
+		t.Error("independent login inherited the previous grant deadline")
 	}
 	if saved["prefix"] != "team" || saved["note"] != "keep-me" {
 		t.Fatalf("operator metadata was not preserved: %#v", saved)
