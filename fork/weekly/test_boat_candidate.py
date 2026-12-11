@@ -77,6 +77,13 @@ def fake_boat(args):
         assert args[0] == BOX
         if "--status" in args:
             assert args[-1] == "123"
+            if case == "status-errors":
+                queue = home / "status-errors.json"
+                errors = json.loads(queue.read_text())
+                if errors:
+                    emit(errors.pop(0))
+                    queue.write_text(json.dumps(errors))
+                    return 1
             if case == "interrupted":
                 os.kill(os.getppid(), signal.SIGTERM)
             if case == "transport" or case == "transient" and not (home / "status-failed").exists():
@@ -217,21 +224,21 @@ sys.exit(int((home/"code").read_text()))
         self.assertFalse(any(REMOTE+"/receipt.json" in cmd for cmd in self.calls))
         self.assertTrue((self.home / "deleted").exists())
 
-    def stock_repeat(self):
-        stock = self.fixture / "stock"
-        shutil.copyfile(HERE / "testdata/tunnel-flake.jsonl", stock / "go-test.log")
-        (stock / "go-test.exit").write_text("1\n")
-        (stock / "go-test-retry.exit").write_text("0\n")
-        (stock / "go-test-retry.log").write_text('{"Action":"pass","Package":"example"}\n')
-        evidence = self.receipt["lanes"]["stock"]["go_test"]
-        evidence.update(exit=1, known_flakes=["TestServerWebsocketTunnel_EndToEndAndTenantIsolation"],
-                        log_sha256=digest(stock / "go-test.log"),
-                        repeat={"exit": 0, "log_sha256": digest(stock / "go-test-retry.log")})
+    def lane_repeat(self, lane="stock", log="tunnel-flake.jsonl",
+                    flake="TestServerWebsocketTunnel_EndToEndAndTenantIsolation"):
+        folder = self.fixture / lane
+        shutil.copyfile(HERE / "testdata" / log, folder / "go-test.log")
+        (folder / "go-test.exit").write_text("1\n")
+        (folder / "go-test-retry.exit").write_text("0\n")
+        (folder / "go-test-retry.log").write_text('{"Action":"pass","Package":"example"}\n')
+        evidence = self.receipt["lanes"][lane]["go_test"]
+        evidence.update(exit=1, known_flakes=[flake], log_sha256=digest(folder / "go-test.log"),
+                        repeat={"exit": 0, "log_sha256": digest(folder / "go-test-retry.log")})
         evidence["network"].append(dict(evidence["network"][0]))
         return evidence
 
     def test_candidate_keeps_both_attempts_of_an_approved_repeat(self):
-        self.stock_repeat()
+        self.lane_repeat()
         proc = self.invoke()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for file in ("go-test.exit", "go-test.log", "go-test-retry.exit", "go-test-retry.log"):
@@ -243,7 +250,7 @@ sys.exit(int((home/"code").read_text()))
                       "go-test.exit", "go-test-retry.exit", "go-test.log", "go-test-retry.log"):
             with self.subTest(field=field):
                 self.setUp()
-                evidence = self.stock_repeat()
+                evidence = self.lane_repeat()
                 if field == "unknown-flake":
                     evidence["known_flakes"] = ["TestUnreviewed"]
                 elif field == "missing-flake":
@@ -257,6 +264,20 @@ sys.exit(int((home/"code").read_text()))
                 reason = "approved repeat" if field in ("unknown-flake", "missing-flake", "repeat-exit") else (
                     "isolated stock" if field == "second-probe" else field)
                 self.refused("normal", reason=reason)
+
+    def test_aistudio_repeat_is_refused_outside_approved_lane_or_commit(self):
+        flake = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end"
+        for lane in ("patched", "stock"):
+            with self.subTest(lane=lane):
+                self.setUp()
+                if lane == "patched":
+                    approved_commit = "8aaf875c8dddf577d47f57b01206bdffa255ddbb"
+                    self.receipt["candidate"]["commit"] = approved_commit
+                    archive = f"cliproxyapi-v1.1.0-soonest-reset-{approved_commit[:12]}.tar.gz"
+                    (self.fixture / ARCHIVE).rename(self.fixture / archive)
+                    self.receipt["archive"]["file"] = archive
+                self.lane_repeat(lane, "aistudio-flake.jsonl", flake)
+                self.refused("normal", reason=f"receipt lacks a passing approved repeat for {lane}")
 
     def test_invalid_cli_pins_never_start_boat(self):
         for values in (dict(snapshot_id="not-a-uuid"), dict(tag="v1/../bad"), dict(patch_tip="abc"),
@@ -375,6 +396,20 @@ sys.exit(int((home/"code").read_text()))
             with self.subTest(case=case):
                 self.setUp()
                 self.assertEqual(self.invoke(case).returncode, code)
+                self.assertEqual(sum("--status" in cmd for cmd in self.calls), polls)
+                self.assertEqual(sum("--detach" in cmd for cmd in self.calls), 1)
+                self.assertEqual(sum("new" in cmd for cmd in self.calls), 1)
+
+    def test_structured_status_errors_allow_only_one_retry(self):
+        retryable = {"ok": False, "status": 409, "retryable": True}
+        unavailable = {"ok": False, "status": 503}
+        fatal = {"ok": False, "status": 403, "retryable": False}
+        for errors, code, polls in (([retryable], 0, 2), ([unavailable, unavailable], 1, 2), ([fatal], 1, 1)):
+            with self.subTest(errors=errors):
+                self.setUp()
+                (self.home / "status-errors.json").write_text(json.dumps(errors))
+                proc = self.invoke("status-errors")
+                self.assertEqual(proc.returncode, code, proc.stderr)
                 self.assertEqual(sum("--status" in cmd for cmd in self.calls), polls)
                 self.assertEqual(sum("--detach" in cmd for cmd in self.calls), 1)
                 self.assertEqual(sum("new" in cmd for cmd in self.calls), 1)

@@ -136,7 +136,8 @@ receipt, image and promotion checks. Manual recovery with
 
 The adapter checks the receipt's upstream and patch pins before fetching
 candidate artifacts. The local output contains `result.json`, `receipt.json`,
-the digest-verified Git history in `candidate.bundle`, the archive, both lanes' `go-test.log` and `go-test.exit`, and
+the digest-verified patch commits in `candidate.bundle`, the archive, both
+lanes' `go-test.log` and `go-test.exit`, and
 `patched/checked/tested/CLIProxyAPI`. A lane that repeated also keeps
 `go-test-retry.log` and `go-test-retry.exit`. Each download uses its own
 private temporary directory for the file and any partials the CLI creates.
@@ -298,8 +299,8 @@ check IDs, names and expected outcomes as on stock.
   again.
 - `cliproxyapi-<tag>-soonest-reset-<commit>.tar.gz` (candidate only), a
   gzipped `docker save` archive. Load it with `docker load -i`.
-- `candidate.bundle` (candidate only), a Git bundle of the candidate branch
-  on top of the official tag, for review.
+- `candidate.bundle` (candidate only) contains the candidate's patch commits
+  for review. It excludes Git objects reachable from the pinned upstream commit.
 - `stock/` and `patched/` for each lane. `checked/` is what the Docker build
   exported: `build/` (gofmt and build logs and exit codes), `tested/` (the
   binary and contract the contract ran, with `sealed.sha256`), `evidence/`
