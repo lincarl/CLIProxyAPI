@@ -64,6 +64,8 @@ def fake_boat(args):
         row = json.loads((home / "clone").read_text())
         assert args == ["--all", "--label", "run=" + row["labels"]["run"]]
         rows = [row] if case != "ambiguous" else [row, dict(row, id="bx_98765432")]
+        if (home / "deleted").exists() and case != "delete-visible":
+            rows = []
         emit({"sandboxes": [dict(row, id="bx_98765432", name="another-job"), *rows]})
     elif command == "delete":
         assert args == [BOX, "--yes"]
@@ -77,12 +79,16 @@ def fake_boat(args):
             assert args[-1] == "123"
             if case == "interrupted":
                 os.kill(os.getppid(), signal.SIGTERM)
-            if case == "transport":
+            if case == "transport" or case == "transient" and not (home / "status-failed").exists():
+                (home / "status-failed").touch()
                 print("secret-api-response", file=sys.stderr)
                 return 10
+            if case == "bad-status":
+                print('{"running":')
+                return 0
             emit(dict(status="lost" if case == "lost" else "exited", running=False, finishedAt="2026-01-01T00:00:00Z",
                       pid=234 if case == "other-process" else 123, processId=123,
-                      exitCode=int((home / "exit").read_text())))
+                      exitCode=int((home / "exit").read_text()), stdout="remote build output", stderr="remote error tail"))
         else:
             index = args.index("--")
             shell, = args[index+1:]
@@ -102,6 +108,8 @@ def fake_boat(args):
         source = home / "sandbox" / "cliproxyapi-build-check" / parts
         if not source.is_file():
             return 1
+        if case == "short-read" and remote.endswith(".tar.gz"):
+            Path(destination + ".boat-part").write_bytes(b"partial")
         shutil.copyfile(source, destination)
         size = source.stat().st_size
         emit({"bytes": size + (case == "short-read" and remote.endswith(".tar.gz"))})
@@ -138,7 +146,15 @@ class BoatTest(unittest.TestCase):
         archive.write_bytes(b"opaque archive")
         self.result = dict(status="candidate", exit_code=0, inputs=PINS, reason="fixture reason", stage="package",
                            details={"receipt": "receipt.json"})
-        self.receipt = dict(candidate={"commit": "d" * 40}, build={"builder_files": {n: digest(tools/n) for n in FILES}},
+        bundle = self.fixture / "candidate.bundle"
+        bundle.write_bytes(b"tested history")
+        self.receipt = dict(tag=PINS["tag"], upstream={"tag": PINS["tag"], "commit": PINS["upstream_commit"],
+                                                      "repository": "https://github.com/router-for-me/CLIProxyAPI.git"},
+                            patch={"base_tag": PINS["patch_base_tag"], "base_commit": PINS["patch_base_commit"],
+                                   "tip": PINS["patch_tip"], "ref": PINS["patch_ref"],
+                                   "repository": "https://github.com/lincarl/CLIProxyAPI.git"},
+                            candidate={"commit": "d" * 40, "bundle": "candidate.bundle", "bundle_sha256": digest(bundle)},
+                            build={"builder_files": {n: digest(tools/n) for n in FILES}},
                             lanes={lane: {"go_test": {"exit": 0, "repeat": None, "known_flakes": [],
                                                        "log_sha256": digest(self.fixture/lane/"go-test.log"),
                                                        "network": [{"network": "cliproxyapi-weekly-tests", "isolated": True}]}}
@@ -158,25 +174,27 @@ shutil.copytree(home/"fixture", out, dirs_exist_ok=True)
 sys.exit(int((home/"code").read_text()))
 """)
         launcher.chmod(0o700)
+        self.launcher_sha256 = digest(launcher)
         (self.home / "pins").write_text(json.dumps(PINS))
         boat = self.home / "boat"
         boat.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                                                        "--fake-boat"]) + ' "$@"\n')
         boat.chmod(0o700)
 
-    def invoke(self, case="normal", code=0, **overrides):
+    def invoke(self, case="normal", code=0, stderr_pipe=subprocess.PIPE, **overrides):
         (self.fixture / "result.json").write_text(json.dumps(self.result))
         (self.fixture / "receipt.json").write_text(json.dumps(self.receipt))
         (self.home / "case").write_text(case)
         (self.home / "code").write_text(str(code))
-        values = {**PINS, "output": str(self.output), "snapshot_id": SNAPSHOT, **overrides}
-        args = [s for k, v in values.items() for s in ("--" + k.replace("_", "-"), v)]
+        values = {**PINS, "output": str(self.output), "snapshot_id": SNAPSHOT,
+                  "launcher_sha256": self.launcher_sha256, **overrides}
+        args = [s for k, v in values.items() if v is not None for s in ("--" + k.replace("_", "-"), v)]
         env = dict(PATH=f"{self.home}:/usr/bin:/bin", HOME=str(self.home), SSH_AUTH_SOCK="unrelated",
                    BOAT_API_URL="https://invalid.invalid", BOAT_ORG="unrelated", BOAT_API_KEY="unrelated",
                    GH_TOKEN="unrelated", HTTPS_PROXY="unrelated")
         proc = subprocess.run([sys.executable, "-I", "-B", str(HERE/"boat_candidate.py"), *args],
-                              env=env, capture_output=True, text=True, timeout=30)
-        self.assertNotIn("secret-api-response", proc.stdout + proc.stderr)
+                              env=env, stdout=subprocess.PIPE, stderr=stderr_pipe, text=True, timeout=30)
+        self.assertNotIn("secret-api-response", proc.stdout + (proc.stderr or ""))
         calls = self.home / "calls"
         self.calls = [json.loads(row) for row in calls.read_text().splitlines()] if calls.exists() else []
         return proc
@@ -242,7 +260,7 @@ sys.exit(int((home/"code").read_text()))
 
     def test_invalid_cli_pins_never_start_boat(self):
         for values in (dict(snapshot_id="not-a-uuid"), dict(tag="v1/../bad"), dict(patch_tip="abc"),
-                       dict(tag=PINS["patch_base_tag"])):
+                       dict(tag=PINS["patch_base_tag"]), dict(launcher_sha256=None), dict(launcher_sha256="bad")):
             with self.subTest(values=values):
                 proc = self.invoke(**values)
                 self.assertEqual(proc.returncode, 2)
@@ -271,19 +289,20 @@ sys.exit(int((home/"code").read_text()))
         self.refused("normal", reason="remote builder files differ")
         self.assertFalse((self.home/"exit").exists())
 
-    def test_hashes_the_single_builder_under_the_template_launcher(self):
+    def test_refuses_missing_top_level_builder_even_if_nested_files_match(self):
         root = self.home / "sandbox/cliproxyapi-builder"
         nested = root / "fork/weekly"
         nested.mkdir(parents=True)
         for name in FILES:
             (root / name).rename(nested / name)
-        self.assertEqual(self.invoke().returncode, 0)
-
-    def test_ambiguous_builder_copy_stops_before_launch(self):
-        root = self.home / "sandbox/cliproxyapi-builder"
-        (root / "old").mkdir()
-        shutil.copyfile(root / "build_candidate.py", root / "old/build_candidate.py")
         self.refused("normal")
+        self.assertFalse((self.home / "exit").exists())
+
+    def test_launcher_hash_mismatch_stops_before_launch(self):
+        launcher = self.home / "sandbox/cliproxyapi-builder/run-weekly-builder"
+        with launcher.open("a") as script:
+            script.write("\n")
+        self.refused("normal", reason="launcher SHA-256 differs")
         self.assertFalse((self.home / "exit").exists())
 
     def test_disagreeing_process_exit_rejects_candidate(self):
@@ -328,7 +347,9 @@ sys.exit(int((home/"code").read_text()))
             with self.subTest(case=case):
                 self.setUp()
                 self.refused(case)
-                self.assertFalse(any("list" in cmd or "exec" in cmd for cmd in self.calls))
+                self.assertFalse(any("exec" in cmd for cmd in self.calls))
+                self.assertEqual(sum("list" in cmd for cmd in self.calls), 1)
+                self.assertIn("list", self.calls[-1])
 
     def test_create_without_an_id_reconciles_exactly_one_match_once(self):
         for case in ("no-id", "bad-id", "ambiguous"):
@@ -336,15 +357,65 @@ sys.exit(int((home/"code").read_text()))
                 self.setUp()
                 self.refused(case, deleted=case != "ambiguous")
                 self.assertEqual(sum("new" in cmd for cmd in self.calls), 1)
-                self.assertEqual(sum("list" in cmd for cmd in self.calls), 1)
+                self.assertEqual(sum("list" in cmd for cmd in self.calls), 1 if case == "ambiguous" else 2)
 
     def test_transport_failure_lost_process_interruption_and_partial_transfer_fail_closed(self):
         reasons = {"transport": "Boat exec failed", "lost": "process exit", "other-process": "different process",
-                   "interrupted": "interrupted", "short-read": "incomplete Boat download", "delete-error": "cleanup unconfirmed"}
+                   "interrupted": "interrupted", "short-read": "incomplete Boat download", "delete-error": "cleanup unconfirmed",
+                   "delete-visible": "cleanup unconfirmed"}
         for case, reason in reasons.items():
             with self.subTest(case=case):
                 self.setUp()
                 self.refused(case, deleted=case != "delete-error", reason=reason)
+                self.assertFalse(list(self.output.rglob("*.boat-part")))
+
+    def test_only_transient_status_reads_are_retried_once(self):
+        for case, code, polls in (("transient", 0, 2), ("transport", 1, 2), ("bad-status", 1, 1),
+                                  ("other-process", 1, 1)):
+            with self.subTest(case=case):
+                self.setUp()
+                self.assertEqual(self.invoke(case).returncode, code)
+                self.assertEqual(sum("--status" in cmd for cmd in self.calls), polls)
+                self.assertEqual(sum("--detach" in cmd for cmd in self.calls), 1)
+                self.assertEqual(sum("new" in cmd for cmd in self.calls), 1)
+
+    def test_receipt_pins_and_fixed_history_bundle_before_payloads(self):
+        for key in ("upstream", "patch", "bundle", "bundle-digest"):
+            with self.subTest(key=key):
+                self.setUp()
+                if key == "upstream":
+                    self.receipt[key]["commit"] = "e" * 40
+                elif key == "patch":
+                    self.receipt[key]["base_tag"] = "v9.0.0"
+                elif key == "bundle":
+                    self.receipt["candidate"]["bundle"] = "../candidate.bundle"
+                else:
+                    (self.fixture / "candidate.bundle").write_bytes(b"corrupt")
+                self.refused("normal")
+                self.assertFalse((self.output / "candidate.bundle").exists())
+                self.assertFalse(any(REMOTE + "/" + ARCHIVE in cmd for cmd in self.calls))
+                if key != "bundle-digest":
+                    self.assertFalse(any(REMOTE + "/candidate.bundle" in cmd for cmd in self.calls))
+
+    def test_completed_failures_keep_diagnostics_and_the_primary_reason(self):
+        logs = ("logs/git.log", "stock/checked/build/build.log", "stock/checked/build/gofmt.log",
+                "stock/checked/contract/contract.log", "stock/go-test-retry.log")
+        for code in (124, 137, 0):
+            with self.subTest(code=code):
+                self.setUp()
+                for name in logs:
+                    path = self.fixture / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("diagnostic\n")
+                self.receipt["patch"]["tip"] = "0" * 40
+                with open("/dev/full", "w") as broken_stderr:
+                    proc = self.invoke(code=code, stderr_pipe=broken_stderr)
+                self.assertEqual(proc.returncode, 1)
+                reason = json.loads((self.output / "result.json").read_text())["reason"]
+                self.assertIn(str(code) if code else "pins", reason)
+                self.assertIn("remote error tail", (self.output / "boat-command.log").read_text())
+                for name in logs:
+                    self.assertEqual((self.output / name).read_text(), "diagnostic\n")
 
     def test_oversize_download_discards_partial_file(self):
         with (self.fixture / ARCHIVE).open("wb") as file:
