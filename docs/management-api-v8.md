@@ -215,7 +215,8 @@ the date and a signature for its ID, refresh token and date. The gateway keeps
 the signing key in `.claude-refresh-expiry/signing-key` under that directory.
 Creating the key requires hard-link support on the auth mount. The list omits
 the deadline when the key is unavailable, the date is unsigned or the
-refresh-token aliases conflict.
+refresh-token aliases conflict. On rotation, the gateway updates an existing
+`refreshToken` alias when it matches the token used for the refresh.
 
 A new login starts with its own lifetime. A successful v8 credential upload
 removes the signature. A v8 fields edit touching either refresh-token spelling

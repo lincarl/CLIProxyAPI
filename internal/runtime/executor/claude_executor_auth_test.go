@@ -484,6 +484,50 @@ func TestClaudeExecutorRefreshSyncsAndClearsPlanMetadata(t *testing.T) {
 	})
 }
 
+func TestClaudeRefreshRotatesMatchingLegacyToken(t *testing.T) {
+	const deadline = "2030-01-02T03:04:05.123456789Z"
+	for _, tc := range []struct {
+		name, canonical, legacy, wantLegacy, wantDeadline string
+	}{
+		{"legacy only", "", "previous", "rotated", deadline},
+		{"both match", "previous", "previous", "rotated", deadline},
+		{"canonical only", "previous", "", "", deadline},
+		{"already in conflict", "previous", "other", "other", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{AuthDir: t.TempDir()}
+			executor := NewClaudeExecutor(cfg)
+			executor.oauthTokenRefresher = func(_ context.Context, _ *cliproxyauth.Auth, input string) (*claudeauth.ClaudeTokenData, error) {
+				if input != "previous" {
+					t.Fatal("refresh used the wrong input token")
+				}
+				return &claudeauth.ClaudeTokenData{AccessToken: "fixture", RefreshToken: "rotated", RefreshTokenExpiresAt: deadline}, nil
+			}
+			auth := &cliproxyauth.Auth{ID: "claude.json", Provider: "claude", Metadata: map[string]any{"type": "claude"}}
+			if tc.canonical != "" {
+				auth.Metadata["refresh_token"] = tc.canonical
+			}
+			if tc.legacy != "" {
+				auth.Metadata["refreshToken"] = tc.legacy
+			}
+			result, err := executor.Refresh(t.Context(), auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Metadata["refresh_token"] != "rotated" {
+				t.Error("canonical token did not rotate")
+			}
+			legacy, present := result.Metadata["refreshToken"]
+			if present != (tc.wantLegacy != "") || present && legacy != tc.wantLegacy {
+				t.Error("unexpected legacy token after rotation")
+			}
+			if got := claudeauth.KnownRefreshExpiry(cfg.AuthDir, result); got != tc.wantDeadline {
+				t.Errorf("verified deadline = %q, want %q", got, tc.wantDeadline)
+			}
+		})
+	}
+}
+
 func TestClaudeRefreshExpirySurvivesRotationAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	store := sdkauth.NewFileTokenStore()

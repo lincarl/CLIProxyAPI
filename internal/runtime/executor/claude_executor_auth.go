@@ -137,9 +137,10 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if auth == nil {
 		return nil, fmt.Errorf("claude executor: auth is nil")
 	}
+	legacyRefreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
 	refreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token")
 	if refreshToken == "" {
-		refreshToken = claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
+		refreshToken = legacyRefreshToken
 	}
 	if refreshToken == "" {
 		return auth, nil
@@ -152,6 +153,9 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
+	if legacyRefreshToken == refreshToken && td.RefreshToken != refreshToken {
+		claudeauth.StoreMetadataString(&auth.Metadata, "refreshToken", td.RefreshToken)
+	}
 	// Profile fields are optional when token rotation succeeds but the follow-up
 	// profile lookup fails. Never erase the previously resolved credential identity.
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)

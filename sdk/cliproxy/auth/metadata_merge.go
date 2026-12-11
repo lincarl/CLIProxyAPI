@@ -66,6 +66,9 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			if k == "refreshToken" {
+				continue
+			}
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "organization_type", "rate_limit_tier", "refresh_token_expires_at", "claude_refresh_expiry_proof":
 				// These describe the newly authenticated grant.
