@@ -8,8 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("sync_recovery_compose.py")
+sys.path.insert(0, str(SCRIPT.parent))
+import sync_recovery_compose as src  # noqa: E402
 OLD = "registry.example/app/web:1.2.3"
 OLD_ID = "sha256:" + "01" * 32
 NEW = "sha256:" + "ab" * 32
@@ -149,19 +152,30 @@ class SyncRecoveryComposeTest(unittest.TestCase):
                 self.answer(*answer)
                 self.assert_refused(reason)
 
+    def test_image_text_inside_a_block_scalar_is_never_the_image(self):
+        block = f"    environment:\n      DESCRIPTION: |\n        image: {OLD}\n"
+        self.write(YAML.replace("@IMAGE@", OLD).replace("    environment:\n", block))
+        original = self.compose.read_bytes()
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.compose.read_bytes(), original.replace(IMAGE_LINE.encode(), IMAGE_LINE.replace(OLD, NEW).encode(), 1))
+        self.assertIn(f"        image: {OLD}\n".encode(), self.compose.read_bytes())
+        self.backup.unlink()
+        self.write(YAML.replace(IMAGE_LINE.replace(OLD, "@IMAGE@"), "").replace("    environment:\n", block))
+        self.assert_refused("must have an image")
+
     def test_layout_drift_refuses(self):
         base = YAML.replace("@IMAGE@", OLD)
         for name, text, reason in [
-            ("two image lines", base + "  worker:\n    image: busybox:1\n", "found 2 image keys"),
-            ("image key in a flow mapping", base + "  worker: {image: busybox:1}\n", "found 2 image keys"),
+            ("two services", base + "  worker:\n    image: busybox:1\n", "exactly one service"),
+            ("service in a flow mapping", base + "  worker: {image: busybox:1}\n", "exactly one service"),
+            ("build-based service", base.replace("    pull_policy", "    build: .\n    pull_policy"), "no build"),
+            ("repeated image key", base.replace("    pull_policy", f"    image: {OLD}\n    pull_policy"), "repeats a key"),
+            ("anchored image", base.replace(f"image: {OLD}", f"image: &web {OLD}"), "anchors or aliases"),
+            ("folded block image", base.replace(f"image: {OLD}", f"image: >-\n      {OLD}"), "plain or quoted"),
             ("old value missing", YAML.replace("@IMAGE@", "registry.example/app/web:1.2.2"), "neither --old nor --new"),
-            ("old value twice", base + f"    labels:\n      previous: {OLD}\n", "outside the image line"),
-            ("old value beside a synced image", YAML.replace("@IMAGE@", NEW) + f"    labels:\n      previous: {OLD}\n",
-             "outside the image line"),
-            ("trailing comment", base.replace(IMAGE_LINE, f"    image: {OLD} # pinned\n"), "unexpected layout"),
-            ("bare value with comma", base.replace(IMAGE_LINE, f"    image: {OLD},\n"), "unexpected layout"),
-            ("bare value continues", base.replace(IMAGE_LINE, IMAGE_LINE + "      -rc1\n"), "continues"),
-            ("lone carriage return", base.replace("never\n", "never\r"), "line breaks"),
+            ("bare value with comma", base.replace(IMAGE_LINE, f"    image: {OLD},\n"), "neither --old nor --new"),
+            ("not YAML", base + "  : [\n", "not plain YAML"),
         ]:
             with self.subTest(name):
                 self.write(text)
@@ -180,6 +194,56 @@ class SyncRecoveryComposeTest(unittest.TestCase):
         self.backup.write_bytes(b"older backup\n")
         self.assert_refused("already exists")
         self.assertEqual(self.backup.read_bytes(), b"older backup\n")
+
+    def in_process(self):
+        args = ["--compose", str(self.compose), "--container", "demo-web", "--old", OLD, "--new", NEW,
+                "--docker", str(self.bin / "docker"), "--apply", "--backup", str(self.backup)]
+        with mock.patch("sys.stderr") as err, mock.patch("sys.stdout"):
+            code = src.main(args)
+        return code, "".join(call.args[0] for call in err.write.call_args_list)
+
+    def test_failed_backup_is_removed_and_nothing_changes(self):
+        before = state(self.compose)
+        with mock.patch.object(src.os, "write", side_effect=OSError(5, "simulated write failure")):
+            code, err = self.in_process()
+        self.assertEqual(code, 3, err)
+        self.assertIn("simulated write failure", err)
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(state(self.compose), before)
+        self.assertEqual(os.listdir(self.app), ["compose.yaml"])
+
+    def test_failure_after_the_replace_exits_4_and_keeps_the_backup(self):
+        original = state(self.compose)
+        real, calls = os.fsync, []
+
+        def fail_after_the_replace(fd):
+            calls.append(fd)
+            if len(calls) == 4:
+                raise OSError(5, "simulated failure after the replace")
+            real(fd)
+
+        with mock.patch.object(src.os, "fsync", side_effect=fail_after_the_replace):
+            code, err = self.in_process()
+        self.assertEqual(code, 4, err)
+        self.assertIn("backup holds the original", err)
+        self.assertEqual(state(self.backup), original)
+        self.assertEqual(self.compose.read_bytes(), YAML.replace("@IMAGE@", NEW).encode())
+
+    def test_backup_on_another_filesystem_refuses_in_check_and_apply(self):
+        device = os.stat(self.root).st_dev
+        other = next((d for d in ("/dev/shm", "/var/tmp", os.path.expanduser("~"))
+                      if os.path.isdir(d) and os.access(d, os.W_OK) and os.stat(d).st_dev != device), None)
+        if other is None:
+            self.skipTest("no writable folder on another filesystem")
+        folder = os.path.realpath(tempfile.mkdtemp(dir=other))
+        self.addCleanup(shutil.rmtree, folder)
+        self.backup = Path(folder) / "compose.yaml.bak"
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result = self.run_tool(*([] if apply else ["--backup", str(self.backup)]), apply=apply)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("another filesystem", result.stderr)
+                self.assertFalse(self.backup.exists())
 
     def test_invalid_arguments_exit_2_before_docker_runs(self):
         for name, extra, run_args in [

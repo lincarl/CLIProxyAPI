@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import collections
+import copy
 import errno
 import hashlib
 import json
@@ -10,17 +11,17 @@ import stat
 import subprocess
 import sys
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 LIMIT = 1 << 20
 DOCKER_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 # Also read by name, since a filesystem need not list the xattrs that hold its ACLs.
 ACL_XATTRS = ("system.nfs4_acl_xdr", "system.posix_acl_access")
 CREATE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-KEY = r"""(?:image|"image"|'image')[ \t]*:"""
-VALUE = r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*"
-KEYS = re.compile(r"(?:^|[{,]|-[ \t])[ \t]*" + KEY)
-IMAGE_LINE = re.compile(
-    rf"""(?P<indent>[ \t]*){KEY}[ \t]*(?:(?P<q>["'])(?P<quoted>{VALUE})(?P=q),?|(?P<bare>{VALUE}))[ \t]*\r?\n?""")
-BREAKS = re.compile("\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]")
+STR_TAG = "tag:yaml.org,2002:str"
 Meta = collections.namedtuple("Meta", "data uid gid mode xattrs")
 
 
@@ -32,22 +33,23 @@ class AfterSwap(Exception):
     pass
 
 
-def parse_args():
+def parse_args(argv):
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        description="Change the image of a standalone recovery Compose file from --old to --new, the image ID "
-                    "that the running container reports. Changes nothing else, and only with --apply. Never "
-                    "starts, stops or recreates containers.",
+        description="Change the image of the one service in a standalone recovery Compose file from --old to "
+                    "--new, the image ID that the running container reports. Changes nothing else, and only with "
+                    "--apply. Never starts, stops or recreates containers. Needs PyYAML.",
         epilog="Exit codes: 0 success, 2 invalid arguments, 3 refused with the Compose file unchanged, "
                "4 failed after replacing the Compose file (the backup holds the original).")
     parser.add_argument("--compose", required=True, metavar="FILE", help="absolute path of the recovery Compose file")
     parser.add_argument("--container", required=True, metavar="NAME", help="container that must be running --new")
     parser.add_argument("--old", required=True, metavar="VALUE", help="image value the file holds now")
     parser.add_argument("--new", required=True, metavar="sha256:HEX64", help="image ID of the running container")
-    parser.add_argument("--backup", metavar="NEWFILE", help="absolute path that must not exist, for a copy of the file")
+    parser.add_argument("--backup", metavar="NEWFILE",
+                        help="absolute path on the Compose file's filesystem that must not exist, for a copy of the file")
     parser.add_argument("--apply", action="store_true", help="write the change; without it only check")
     parser.add_argument("--docker", default="/usr/bin/docker", metavar="PATH", help="default: %(default)s")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not (args.old.isascii() and args.old.isprintable() and re.fullmatch(r"""[^\s"'#,]{1,255}""", args.old)):
         parser.error("--old must be 1 to 255 printable ASCII characters without whitespace, quotes, '#' or ','")
     if not re.fullmatch("sha256:[0-9a-f]{64}", args.new) or args.new == args.old:
@@ -122,45 +124,68 @@ def open_file(dfd, name):
         os.close(fd)
 
 
+if yaml is not None:
+    class UniqueKeyLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            self.flatten_mapping(node)
+            keys = [self.construct_object(key, deep=True) for key, _ in node.value]
+            if len(keys) != len(set(keys)):
+                raise Refused(f"the file repeats a key on line {node.start_mark.line + 1}")
+            return super().construct_mapping(node, deep=deep)
+
+
+def load(text):
+    """Return (document, image scalar node), refusing anything but one service with a plain or quoted image."""
+    try:
+        if any(isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None)
+               for event in yaml.parse(text, Loader=yaml.SafeLoader)):
+            raise Refused("the file uses YAML anchors or aliases")
+        root = yaml.compose(text, Loader=UniqueKeyLoader)
+        document = yaml.load(text, Loader=UniqueKeyLoader)
+    except (yaml.YAMLError, TypeError) as err:
+        raise Refused(f"the file is not plain YAML: {' '.join(str(err).split())[:200]}") from None
+    services = document.get("services") if isinstance(document, dict) else None
+    if not isinstance(services, dict) or len(services) != 1 or not isinstance(next(iter(services)), str):
+        raise Refused("the file must have a services mapping with exactly one service")
+    (service,) = services.values()
+    if not isinstance(service, dict) or "build" in service or not isinstance(service.get("image"), str):
+        raise Refused("the service must have an image and no build")
+    node = value_of(value_of(value_of(root, "services"), next(iter(services))), "image")
+    if node.tag != STR_TAG or node.style not in (None, "'", '"'):
+        raise Refused(f"the image on line {node.start_mark.line + 1} is not a plain or quoted string")
+    return document, node
+
+
+def value_of(node, key):
+    return next(value for name, value in node.value if name.value == key)
+
+
 def plan(data, old, new):
+    if yaml is None:
+        raise Refused("PyYAML is not installed for this Python")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise Refused("the file is not valid UTF-8") from None
-    if "\0" in text:
-        raise Refused("the file contains NUL bytes")
-    if BREAKS.search(text):
-        raise Refused("the file has line breaks other than LF and CRLF")
-    lines = text.splitlines(keepends=True)
-    keys = [index for index, line in enumerate(lines) for _ in KEYS.finditer(line)]
-    if len(keys) != 1:
-        raise Refused(f"found {len(keys)} image keys, expected 1")
-    index = keys[0]
-    line, number = lines[index], index + 1
-    match = IMAGE_LINE.fullmatch(line)
-    if not match:
-        raise Refused(f"unexpected layout on image line {number}")
-    following = next((rest for rest in lines[number:] if rest.strip()), "")
-    if len(following) - len(following.lstrip(" \t")) > len(match["indent"]):
-        raise Refused(f"the value on image line {number} continues on the next line")
-    group = "quoted" if match["quoted"] else "bare"
-    value = match[group]
+    document, node = load(text)
+    value, number = document["services"][next(iter(document["services"]))]["image"], node.start_mark.line + 1
     if value not in (old, new):
-        raise Refused(f"image line {number} holds neither --old nor --new")
-    option, other = ("--new", old) if value == new else ("--old", new)
-    if text.count(value) != 1 or other in text:
-        raise Refused(f"image line {number} holds {option}, but --old or --new also occurs outside the image line")
+        raise Refused(f"the image on line {number} is neither --old nor --new")
     if value == new:
         return number, None
-    start, end = match.span(group)
-    lines[index] = line[:start] + new + line[end:]
-    return number, "".join(lines).encode()
+    quote = node.style or ""
+    start, end = node.start_mark.index, node.end_mark.index
+    if text[start:end] != quote + old + quote:
+        raise Refused(f"the image on line {number} is not written as the single value --old")
+    changed = text[:start] + quote + new + quote + text[end:]
+    expected = copy.deepcopy(document)
+    expected["services"][next(iter(expected["services"]))]["image"] = new
+    if load(changed)[0] != expected:
+        raise Refused("the replacement would change more than the image value")
+    return number, changed.encode()
 
 
 def fill(fd, want, label):
-    view = memoryview(want.data)
-    while view:
-        view = view[os.write(fd, view):]
     os.fchown(fd, want.uid, want.gid)
     for name in xattrs(fd).keys() - want.xattrs.keys():
         os.removexattr(fd, name)
@@ -169,6 +194,9 @@ def fill(fd, want, label):
     # Copying an ACL xattr can set the mode already, and chmod fails on ZFS with aclmode=restricted.
     if stat.S_IMODE(os.fstat(fd).st_mode) != want.mode:
         os.fchmod(fd, want.mode)
+    view = memoryview(want.data)
+    while view:
+        view = view[os.write(fd, view):]
     os.fsync(fd)
     identity, got = describe(fd, label)
     if got != want:
@@ -176,7 +204,19 @@ def fill(fd, want, label):
     return identity
 
 
-def swap(dfd, name, identity, meta, new_data):
+def write_backup(dfd, name, meta):
+    fd = os.open(name, CREATE, 0o600, dir_fd=dfd)
+    try:
+        fill(fd, meta, "the backup")
+        os.fsync(dfd)
+    except BaseException:
+        os.unlink(name, dir_fd=dfd)
+        raise
+    finally:
+        os.close(fd)
+
+
+def swap(dfd, name, identity, meta, new_data, state):
     tmp = f".{name}.{os.urandom(8).hex()}.tmp"
     fd = os.open(tmp, CREATE, 0o600, dir_fd=dfd)
     try:
@@ -184,15 +224,18 @@ def swap(dfd, name, identity, meta, new_data):
         if open_file(dfd, name) != (identity, meta):
             raise Refused(f"{name} changed while the helper ran")
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-    except BaseException:
-        os.unlink(tmp, dir_fd=dfd)
-        raise
+        state["replaced"] = True
     finally:
         os.close(fd)
-    return tmp_identity
+        if not state["replaced"]:
+            os.unlink(tmp, dir_fd=dfd)
+    os.fsync(dfd)
+    new_identity, got = open_file(dfd, name)
+    if new_identity[:2] != tmp_identity[:2] or got != meta._replace(data=new_data):
+        raise Refused(f"{name} does not hold the intended bytes, owner, group, mode and extended attributes")
 
 
-def run(args):
+def run(args, state):
     check_container(args.docker, args.container, args.new)
     dfd, name = open_folder(args.compose, "--compose")
     identity, meta = open_file(dfd, name)
@@ -202,45 +245,37 @@ def run(args):
               "sha256_after": hashlib.sha256(new_data or meta.data).hexdigest()}
     if new_data is None:
         return result
-    before, after = meta.data.split(b"\n"), new_data.split(b"\n")
-    changed = [index for index, pair in enumerate(zip(before, after)) if pair[0] != pair[1]]
-    if len(before) != len(after) or changed != [number - 1] or plan(new_data, args.old, args.new) != (number, None):
-        raise Refused("the replacement would change more than the image value")
     result["status"] = "would-update"
     if args.backup:
         backup_dfd, backup_name = open_folder(args.backup, "--backup")
+        if os.fstat(backup_dfd).st_dev != identity[0]:
+            raise Refused(f"--backup {args.backup} is on another filesystem than the Compose file")
         if backup_name in os.listdir(backup_dfd):
             raise Refused(f"--backup {args.backup} already exists")
     if not args.apply:
         return result
-    fd = os.open(backup_name, CREATE, 0o600, dir_fd=backup_dfd)
+    write_backup(backup_dfd, backup_name, meta)
     try:
-        fill(fd, meta, "the backup")
-        os.fsync(backup_dfd)
-        tmp_identity = swap(dfd, name, identity, meta, new_data)
+        swap(dfd, name, identity, meta, new_data, state)
     except (Refused, OSError) as err:
+        if state["replaced"]:
+            raise
         raise Refused(f"{err} (the backup {args.backup} was kept)") from err
-    finally:
-        os.close(fd)
-    try:
-        os.fsync(dfd)
-        new_identity, got = open_file(dfd, name)
-        if new_identity[:2] != tmp_identity[:2] or got != meta._replace(data=new_data):
-            raise Refused(f"{name} does not hold the intended bytes, owner, group, mode and extended attributes")
-    except (Refused, OSError) as err:
-        raise AfterSwap(str(err)) from err
     result.update(status="updated", backup=args.backup)
     return result
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    state = {"replaced": False}
     try:
-        print(json.dumps(run(args)))
-    except AfterSwap as err:
-        print(f"failed after replacing the file, the backup holds the original: {err}", file=sys.stderr)
-        return 4
-    except (Refused, OSError) as err:
+        print(json.dumps(run(args, state)))
+    except Exception as err:
+        if state["replaced"]:
+            print(f"failed after replacing the file, the backup holds the original: {err}", file=sys.stderr)
+            return 4
+        if not isinstance(err, (Refused, OSError)):
+            raise
         print(f"refused: {err}", file=sys.stderr)
         return 3
     return 0

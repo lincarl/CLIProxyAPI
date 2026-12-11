@@ -7,7 +7,8 @@ checks the installed builder files, both full go test runs and the tested and
 packaged binary against the receipt.
 
 With --apply it runs the updater's --claude-only run once in this process, with
-copies of the checked result, receipt and archive in place of a new build. The
+copies of the checked result, receipt and archive in place of a new build, after
+checking the receipt and archive against SHA-256 values recorded apart. The
 updater keeps its lock, checks, health checks, rollback and messages. The
 builder never runs, and the output folder is never changed.
 
@@ -26,10 +27,12 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 PIN_KEYS = ("patch_ref", "patch_tip", "patch_base_tag", "patch_base_commit")
 BUILDER_FILES = ("build_candidate.py", "lane.sh", "lane.Dockerfile", "runtime.Dockerfile", "netcheck.py")
+LANE_API = ("load_config", "latest_official_release", "verify_patch_pins", "read_build_output", "build_candidate")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -51,14 +54,16 @@ def sha256_hex(value):
 
 def protected(path, option):
     """Refuse unless only root and this user can change path. A folder that no one else can
-    enter shields the folders below it, so they may be group writable."""
+    enter shields the folders below it, so they may be group writable. A sticky folder only
+    protects the entries of others, so it is allowed above path but not as path."""
     require(os.path.isabs(path) and os.path.realpath(path) == path, f"{option} {path} is not reached without symlinks")
     shielded, current = False, "/"
     for part in [""] + path.strip("/").split("/"):
         current = os.path.join(current, part)
         info = os.lstat(current)
+        sticky = info.st_mode & stat.S_ISVTX and current != path
         require(info.st_uid in (0, os.getuid()), f"{current} belongs to another user")
-        require(shielded or not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX, f"{current} can be changed by others")
+        require(shielded or not info.st_mode & 0o022 or sticky, f"{current} can be changed by others")
         shielded = shielded or not info.st_mode & 0o077
     require(stat.S_ISDIR(info.st_mode), f"{option} {path} is not a folder")
     return info
@@ -104,21 +109,34 @@ def field(value, *keys):
     return value
 
 
-def verify(args):
+def verify(args, pycache):
+    require(sys.flags.isolated, "run this with python3 -I, so that no environment variable or user folder changes imports")
     output = args.output
     info = protected(output, "--output")
     require(info.st_uid == os.getuid() and not info.st_mode & 0o077, f"{output} must be private to this user")
+    result, receipt_bytes = read(output, "result.json"), read(output, "receipt.json")
+    require(args.receipt_sha256 in (None, hashlib.sha256(receipt_bytes).hexdigest()),
+            "receipt.json does not have the SHA-256 given with --receipt-sha256")
     protected(args.adapter_dir, "--adapter-dir")
     for name in ("cliproxyapi_claude_lane.py", "truenas_weekly_apps.py"):
         info = os.lstat(os.path.join(args.adapter_dir, name))
         require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
                 f"{name} in --adapter-dir is not a regular file that only its owner can change")
-    sys.dont_write_bytecode = True
+    # An empty private cache folder makes every later import, dependencies included, compile from source
+    # instead of loading a .pyc that someone could have placed next to it.
+    sys.pycache_prefix, sys.dont_write_bytecode = pycache, True
     sys.path.insert(0, args.adapter_dir)
-    import cliproxyapi_claude_lane as lane
-    import truenas_weekly_apps as updater
+    try:
+        import cliproxyapi_claude_lane as lane
+        import truenas_weekly_apps as updater
+    except Exception as err:
+        raise Refused(f"the updater modules cannot be imported: {type(err).__name__}: {err}")
     for module in (lane, updater):
         require(os.path.dirname(module.__file__) == args.adapter_dir, f"{module.__name__} was not loaded from --adapter-dir")
+    missing = [name for name in LANE_API if not callable(getattr(lane, name, None))]
+    missing += [name for name in ("main",) if not callable(getattr(updater, name, None))]
+    missing += [name for name in ("CLAUDE_LANE_CONFIG",) if not hasattr(updater, name)]
+    require(not missing, f"the updater modules lack {', '.join(missing)}")
 
     try:
         cfg = lane.load_config(updater.CLAUDE_LANE_CONFIG)
@@ -130,10 +148,10 @@ def verify(args):
         raise Refused(f"the updater refused: {err}")
     require(production.get("status") == "candidate", "the updater does not read a candidate from --output")
 
-    result, receipt_bytes = read(output, "result.json"), read(output, "receipt.json")
     receipt = json.loads(receipt_bytes)
-    builder = Path(cfg["builder"]).resolve(strict=True).parent
-    installed = {name: digest(builder, name) for name in BUILDER_FILES}
+    builder = Path(cfg["builder"]).resolve(strict=True)
+    require(builder.name == "build_candidate.py", "the configured builder does not resolve to build_candidate.py")
+    installed = {name: digest(builder.parent, name) for name in BUILDER_FILES}
     require(field(receipt, "build", "builder_files") == installed, "the installed builder files differ from the receipt's")
     for lane_name in ("stock", "patched"):
         go_test = field(receipt, "lanes", lane_name, "go_test")
@@ -202,24 +220,28 @@ def promote(args, lane, updater, cfg, expected, production, files):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     parser.add_argument("--adapter-dir", required=True,
                         help="installed updater folder with cliproxyapi_claude_lane.py and truenas_weekly_apps.py")
     parser.add_argument("--output", required=True, help="output folder of a successful build_candidate.py run")
     parser.add_argument("--archive-sha256", type=sha256_hex,
                         help="archive SHA-256 recorded apart from the output folder; required with --apply")
+    parser.add_argument("--receipt-sha256", type=sha256_hex,
+                        help="receipt.json SHA-256 recorded apart from the output folder; required with --apply")
     parser.add_argument("--apply", action="store_true", help="promote the checked candidate with the updater")
     args = parser.parse_args(argv)
-    if args.apply and args.archive_sha256 is None:
-        parser.error("--apply requires --archive-sha256")
-    try:
-        lane, updater, cfg, expected, production, files, summary = verify(args)
-    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as err:
-        print(f"refused: {type(err).__name__ + ': ' if not isinstance(err, Refused) else ''}{err}", file=sys.stderr)
-        return 3
-    print(json.dumps(summary))
-    sys.stdout.flush()
-    return promote(args, lane, updater, cfg, expected, production, files) if args.apply else 0
+    if args.apply and (args.archive_sha256 is None or args.receipt_sha256 is None):
+        parser.error("--apply requires --archive-sha256 and --receipt-sha256")
+    with tempfile.TemporaryDirectory(prefix="promote-pycache-") as pycache:
+        try:
+            lane, updater, cfg, expected, production, files, summary = verify(args, pycache)
+        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+            print(f"refused: {type(err).__name__ + ': ' if not isinstance(err, Refused) else ''}{err}", file=sys.stderr)
+            return 3
+        print(json.dumps(summary))
+        sys.stdout.flush()
+        return promote(args, lane, updater, cfg, expected, production, files) if args.apply else 0
 
 
 if __name__ == "__main__":
