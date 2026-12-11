@@ -12,11 +12,14 @@ hand and syncing the recovery Compose file.
 
 ## Requirements
 
-The controller needs Python 3 (the tests ran on 3.12 and 3.14), Git, GNU tar
-and Docker Engine 28.0 or later on `linux/amd64`, with the Buildx plugin
+The build host that runs `build_candidate.py` needs Python 3 (the tests ran
+on 3.12 and 3.14), Git, GNU tar and Docker Engine 28.0 or later on
+`linux/amd64`, with the Buildx plugin
 installed as a system CLI plugin (for example the `docker-buildx-plugin`
 package). The user running the builder must be able to use the daemon at
-`unix:///var/run/docker.sock`.
+`unix:///var/run/docker.sock`. For Boat builds, the sandbox runs Docker and
+builds the Go binary. The controller can run the adapter without local
+Docker or a Go toolchain.
 
 The builder gives Docker a fixed environment: that local socket, an empty
 client configuration and no proxy variables. Registry logins, proxies,
@@ -33,8 +36,9 @@ builder uses no Git credentials, no user Git configuration and no Git hooks.
 
 The upstream WebRTC tests need a network interface other than loopback, so
 `go test` cannot run with no network. It runs in a container attached only to
-a Docker network named `cliproxyapi-weekly-tests`, which an operator creates
-once on the controller:
+a Docker network named `cliproxyapi-weekly-tests`. Create it once on the
+build host. For Boat builds, run this command inside the template before
+saving the snapshot.
 
 ```sh
 docker network create --driver bridge --internal \
