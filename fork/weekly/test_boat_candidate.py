@@ -62,6 +62,7 @@ def fake_boat(args):
         emit({"event": "ready", "id": BOX if case != "changed-id" else "bx_98765432"})
     elif command == "list":
         row = json.loads((home / "clone").read_text())
+        assert args == ["--all", "--label", "run=" + row["labels"]["run"]]
         rows = [row] if case != "ambiguous" else [row, dict(row, id="bx_98765432")]
         emit({"sandboxes": [dict(row, id="bx_98765432", name="another-job"), *rows]})
     elif command == "delete":
@@ -138,7 +139,8 @@ class BoatTest(unittest.TestCase):
         self.result = dict(status="candidate", exit_code=0, inputs=PINS, reason="fixture reason", stage="package",
                            details={"receipt": "receipt.json"})
         self.receipt = dict(candidate={"commit": "d" * 40}, build={"builder_files": {n: digest(tools/n) for n in FILES}},
-                            lanes={lane: {"go_test": {"exit": 0, "log_sha256": digest(self.fixture/lane/"go-test.log"),
+                            lanes={lane: {"go_test": {"exit": 0, "repeat": None, "known_flakes": [],
+                                                       "log_sha256": digest(self.fixture/lane/"go-test.log"),
                                                        "network": [{"network": "cliproxyapi-weekly-tests", "isolated": True}]}}
                                    for lane in ("stock", "patched")},
                             archive={"file": ARCHIVE, "size": archive.stat().st_size, "sha256": digest(archive)},
@@ -197,6 +199,47 @@ sys.exit(int((home/"code").read_text()))
         self.assertFalse(any(REMOTE+"/receipt.json" in cmd for cmd in self.calls))
         self.assertTrue((self.home / "deleted").exists())
 
+    def stock_repeat(self):
+        stock = self.fixture / "stock"
+        shutil.copyfile(HERE / "testdata/tunnel-flake.jsonl", stock / "go-test.log")
+        (stock / "go-test.exit").write_text("1\n")
+        (stock / "go-test-retry.exit").write_text("0\n")
+        (stock / "go-test-retry.log").write_text('{"Action":"pass","Package":"example"}\n')
+        evidence = self.receipt["lanes"]["stock"]["go_test"]
+        evidence.update(exit=1, known_flakes=["TestServerWebsocketTunnel_EndToEndAndTenantIsolation"],
+                        log_sha256=digest(stock / "go-test.log"),
+                        repeat={"exit": 0, "log_sha256": digest(stock / "go-test-retry.log")})
+        evidence["network"].append(dict(evidence["network"][0]))
+        return evidence
+
+    def test_candidate_keeps_both_attempts_of_an_approved_repeat(self):
+        self.stock_repeat()
+        proc = self.invoke()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for file in ("go-test.exit", "go-test.log", "go-test-retry.exit", "go-test-retry.log"):
+            self.assertEqual((self.output / "stock" / file).read_bytes(), (self.fixture / "stock" / file).read_bytes())
+        self.assertEqual(json.loads((self.output / "receipt.json").read_text()), self.receipt)
+
+    def test_repeat_requires_known_failure_two_isolated_runs_and_matching_files(self):
+        for field in ("unknown-flake", "missing-flake", "repeat-exit", "second-probe",
+                      "go-test.exit", "go-test-retry.exit", "go-test.log", "go-test-retry.log"):
+            with self.subTest(field=field):
+                self.setUp()
+                evidence = self.stock_repeat()
+                if field == "unknown-flake":
+                    evidence["known_flakes"] = ["TestUnreviewed"]
+                elif field == "missing-flake":
+                    evidence["known_flakes"] = []
+                elif field == "repeat-exit":
+                    evidence["repeat"]["exit"] = 1
+                elif field == "second-probe":
+                    evidence["network"][1]["isolated"] = False
+                else:
+                    (self.fixture / "stock" / field).write_text("mismatch")
+                reason = "approved repeat" if field in ("unknown-flake", "missing-flake", "repeat-exit") else (
+                    "isolated stock" if field == "second-probe" else field)
+                self.refused("normal", reason=reason)
+
     def test_invalid_cli_pins_never_start_boat(self):
         for values in (dict(snapshot_id="not-a-uuid"), dict(tag="v1/../bad"), dict(patch_tip="abc"),
                        dict(tag=PINS["patch_base_tag"])):
@@ -251,7 +294,7 @@ sys.exit(int((home/"code").read_text()))
         self.refused("normal", reason="result disagrees")
         self.assertFalse(any(REMOTE+"/receipt.json" in cmd for cmd in self.calls))
 
-    def test_receipt_must_match_builder_and_both_first_isolated_runs(self):
+    def test_receipt_must_match_builder_and_both_isolated_lanes(self):
         for key in ("builder", "stock-exit", "patched-network", "wrong-log", "wrong-binary", "wrong-archive"):
             with self.subTest(key=key):
                 self.setUp()
@@ -267,7 +310,7 @@ sys.exit(int((home/"code").read_text()))
                     self.receipt["binary"]["sha256"] = "0"*64
                 else:
                     self.receipt["archive"]["sha256"] = "0"*64
-                reasons = {"builder": "different builder", "stock-exit": "isolated stock", "patched-network": "isolated patched",
+                reasons = {"builder": "different builder", "stock-exit": "approved repeat", "patched-network": "isolated patched",
                            "wrong-log": "go-test.log differs", "wrong-binary": "CLIProxyAPI differs", "wrong-archive": ".tar.gz differs"}
                 self.refused("normal", reason=reasons[key])
 

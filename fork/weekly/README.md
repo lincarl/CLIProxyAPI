@@ -114,16 +114,22 @@ The remote builder writes to `/home/user/cliproxyapi-build-check`. It keeps
 its public-source downloads and its normal container network checks. The
 adapter gives the builder 2,700 seconds and checks the detached process's
 exit against the pins, status and exit code in `result.json`. A stock hold
-returns 10. For a candidate, both first full Go test runs must pass on the
-isolated test network. The adapter verifies both log hashes and exit files,
-the patched binary hash, and the archive name, size and digest. It copies
-the archive as opaque bytes. The controller then applies its existing
-receipt, image and promotion checks.
+returns 10. Each lane must pass its first full Go test run or the one full
+repeat the builder allows for a [known upstream flake](#known-upstream-flakes).
+The builder checks the source blobs and classifies the first log. For a
+repeat, the adapter checks that the receipt names approved failures for
+that lane and commit, records exit 1 followed by exit 0, and shows an
+isolated test network for each attempt. It verifies every log hash and exit
+file, the patched binary hash, and the archive name, size and digest. It
+copies the archive as opaque bytes. The controller then applies its existing
+receipt, image and promotion checks. Manual recovery with
+`promote_candidate.py` requires both lanes to pass on their first run.
 
 The local candidate output contains `result.json`, `receipt.json`, the
 archive, both lanes' `go-test.log` and `go-test.exit`, and
-`patched/checked/tested/CLIProxyAPI`. Each download uses a private partial
-file. Limits are 16 MiB per JSON file, 1 GiB per Go log, 512 MiB for the
+`patched/checked/tested/CLIProxyAPI`. A lane that repeated also keeps
+`go-test-retry.log` and `go-test-retry.exit`. Each download uses a private
+partial file. Limits are 16 MiB per JSON file, 1 GiB per Go log, 512 MiB for the
 binary and 2 GiB for the archive. The adapter reserves 256 MiB of free disk
 space and allows at most five minutes per download within its 55-minute
 work budget. It reserves another 45 seconds for cleanup.
