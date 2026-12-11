@@ -67,8 +67,8 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "organization_type", "rate_limit_tier":
-				// These describe the current upstream OAuth plan, not operator policy.
+			case "organization_type", "rate_limit_tier", "refresh_token_expires_at":
+				// These describe the newly authenticated grant.
 				continue
 			}
 		}

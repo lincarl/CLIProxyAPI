@@ -199,6 +199,29 @@ retain the corresponding business operation's fields.
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
+### Claude subscription login expiry
+
+An enabled Claude OAuth credential in the manager-backed `GET /credentials` list
+can include `refresh_token_expires_at` as a UTC RFC3339 timestamp with optional
+fractional seconds. It comes from Anthropic’s positive `refresh_token_expires_in`
+on login or refresh. An ordinary refresh can rotate the token and keep a known
+deadline when Anthropic omits the lifetime. An absent field means the deadline
+is unknown. Disk-only listings omit it.
+
+The gateway keeps a local digest under `.claude-refresh-expiry/` in its auth
+directory to verify the credential ID, refresh token and deadline after a file
+watch or restart. Restoring those same values directly on the same gateway
+can reproduce the observation. Moving a credential JSON file alone to another
+gateway does not transfer it. If the gateway cannot verify the digest, it omits
+the deadline.
+
+A new login starts with its own lifetime. Uploading a credential through v8 or
+patching either refresh-token spelling clears its previous observation, even
+when the token is identical. The fields endpoint ignores a supplied deadline
+alongside editable fields and returns HTTP 400 for a deadline-only edit. A v8
+upload that includes a deadline fails if the gateway cannot invalidate the
+previous local observation.
+
 ## OAuth
 
 The login URL is shared by all providers. Set the required `provider` query
