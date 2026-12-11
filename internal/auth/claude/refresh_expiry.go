@@ -1,7 +1,8 @@
 package claude
 
 import (
-	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,91 +15,113 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
 const RefreshExpiryField = "refresh_token_expires_at"
+const RefreshExpiryProofField = "claude_refresh_expiry_proof"
 
-// Credential JSON can be imported verbatim. Keep the provider observation outside
-// that JSON and bind it to the credential ID, refresh token and exact UTC deadline.
-func expiryRecordPath(dir, id string) string {
-	if dir == "" || id == "" {
+// The installation key is never replaced. A discarded or failed credential save
+// therefore cannot invalidate another login's proof.
+func expiryKey(dir string, create bool) []byte {
+	if dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, ".claude-refresh-expiry", "signing-key")
+	key, err := os.ReadFile(path)
+	if create && errors.Is(err, os.ErrNotExist) {
+		key = make([]byte, sha256.Size)
+		rand.Read(key)
+		staged := filepath.Join(filepath.Dir(path), ".key-"+rand.Text())
+		if errWrite := misc.WriteFileAtomic(staged, key, 0600); errWrite != nil {
+			return nil
+		}
+		defer func() {
+			if errRemove := os.Remove(staged); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+				log.Warn("failed to remove staged Claude expiry signing key")
+			}
+		}()
+		if errLink := os.Link(staged, path); errLink == nil {
+			return key
+		} else if !errors.Is(errLink, os.ErrExist) {
+			return nil
+		}
+		key, err = os.ReadFile(path)
+	}
+	if err != nil || len(key) != sha256.Size {
+		return nil
+	}
+	return key
+}
+
+func refreshExpiryProof(key []byte, id, token, deadline string) string {
+	if len(key) == 0 || id == "" || token == "" || deadline == "" {
 		return ""
 	}
 	if runtime.GOOS == "windows" {
 		id = strings.ToLower(id)
 	}
-	digest := sha256.Sum256([]byte(id))
-	return filepath.Join(dir, ".claude-refresh-expiry", hex.EncodeToString(digest[:]))
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(id + "\x00" + deadline + "\x00" + token))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func expiryDigest(token, deadline string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(deadline + "\x00" + token))
+func (ts *ClaudeTokenStorage) PrepareLoginRefreshExpiry(dir string, auth *coreauth.Auth) {
+	if ts != nil {
+		setObservedRefreshExpiry(dir, auth, ts.RefreshToken, ts.RefreshTokenExpiresAt)
+	}
 }
 
-func ForgetRefreshExpiry(dir, id string) error {
-	if path := expiryRecordPath(dir, id); path != "" {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+func expiryRefreshToken(auth *coreauth.Auth) string {
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+	rawToken, present := auth.Metadata["refresh_token"]
+	token, _ := rawToken.(string)
+	if !present {
+		if ts, ok := auth.Storage.(*ClaudeTokenStorage); ok && ts != nil {
+			token = ts.RefreshToken
+		}
+	} else if token == "" {
+		return ""
+	}
+	if raw, ok := auth.Metadata["refreshToken"]; ok {
+		alias, ok := raw.(string)
+		if !ok || (token != "" && alias != "" && alias != token) {
+			return ""
+		}
+		if token == "" {
+			return alias
 		}
 	}
-	return nil
-}
-
-func recordRefreshExpiry(dir, id, token, deadline string) {
-	path := expiryRecordPath(dir, id)
-	if path == "" || token == "" || deadline == "" {
-		return
-	}
-	digest := expiryDigest(token, deadline)
-	// Observation storage is best effort. A missing or mismatched record hides
-	// the warning without preventing login or token rotation.
-	_ = misc.WriteFileAtomic(path, digest[:], 0600)
-}
-
-func (ts *ClaudeTokenStorage) RecordLoginRefreshExpiry(dir, id string) {
-	if ts == nil {
-		return
-	}
-	if ts.RefreshTokenExpiresAt == "" {
-		_ = ForgetRefreshExpiry(dir, id)
-		return
-	}
-	recordRefreshExpiry(dir, id, ts.RefreshToken, ts.RefreshTokenExpiresAt)
+	return token
 }
 
 func KnownRefreshExpiry(dir string, auth *coreauth.Auth) string {
 	deadline := ReadMetadataString(&auth.Metadata, RefreshExpiryField)
-	token := ReadMetadataString(&auth.Metadata, "refresh_token")
-	if token == "" {
-		token = ReadMetadataString(&auth.Metadata, "refreshToken")
-	}
-	if ts, ok := auth.Storage.(*ClaudeTokenStorage); ok && ts != nil && token == "" {
-		token = ts.RefreshToken
-	}
-	return verifiedRefreshExpiry(dir, auth.ID, token, deadline)
-}
-
-func verifiedRefreshExpiry(dir, id, token, deadline string) string {
-	if token == "" || len(deadline) == 0 || len(deadline) > len(time.RFC3339Nano) {
+	proof := ReadMetadataString(&auth.Metadata, RefreshExpiryProofField)
+	if len(deadline) == 0 || len(deadline) > len(time.RFC3339Nano) || len(proof) != hex.EncodedLen(sha256.Size) {
 		return ""
 	}
 	expiry, err := time.Parse(time.RFC3339Nano, deadline)
 	if err != nil || expiry.IsZero() || expiry.UTC().Format(time.RFC3339Nano) != deadline {
 		return ""
 	}
-	path := expiryRecordPath(dir, id)
-	if path == "" {
-		return ""
-	}
-	digest := expiryDigest(token, deadline)
-	proof, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(proof, digest[:]) {
+	expected := refreshExpiryProof(expiryKey(dir, false), auth.ID, expiryRefreshToken(auth), deadline)
+	if !hmac.Equal([]byte(expected), []byte(proof)) {
 		return ""
 	}
 	return deadline
 }
 
-func SetRefreshExpiry(auth *coreauth.Auth, deadline string) {
+func setObservedRefreshExpiry(dir string, auth *coreauth.Auth, token, deadline string) {
+	proof := ""
+	if token != "" && deadline != "" {
+		proof = refreshExpiryProof(expiryKey(dir, true), auth.ID, token, deadline)
+	}
+	if proof == "" {
+		deadline = ""
+	}
+	SyncMetadataString(&auth.Metadata, RefreshExpiryProofField, proof)
 	SyncMetadataString(&auth.Metadata, RefreshExpiryField, deadline)
 	if ts, ok := auth.Storage.(*ClaudeTokenStorage); ok && ts != nil {
 		updated := *ts
@@ -108,23 +131,24 @@ func SetRefreshExpiry(auth *coreauth.Auth, deadline string) {
 	}
 }
 
+func ClearRefreshExpiry(auth *coreauth.Auth) {
+	setObservedRefreshExpiry("", auth, "", "")
+}
+
 func ApplyRefreshedExpiry(cfg *config.Config, auth *coreauth.Auth, previousToken string, data *ClaudeTokenData) {
 	dir := ""
 	if cfg != nil {
 		dir = cfg.AuthDir
 	}
 	deadline := data.RefreshTokenExpiresAt
-	if deadline == "" {
-		deadline = verifiedRefreshExpiry(dir, auth.ID, previousToken, ReadMetadataString(&auth.Metadata, RefreshExpiryField))
+	if deadline == "" && !data.refreshLifetimePresent {
+		deadline = KnownRefreshExpiry(dir, auth)
 	}
 	token := data.RefreshToken
 	if strings.TrimSpace(token) == "" {
 		token = previousToken
 	}
-	if deadline != "" {
-		recordRefreshExpiry(dir, auth.ID, token, deadline)
-	}
-	SetRefreshExpiry(auth, deadline)
+	setObservedRefreshExpiry(dir, auth, token, deadline)
 }
 
 func HasSetupTokenMetadata(auth *coreauth.Auth) bool {
