@@ -13,9 +13,10 @@ import (
 
 // RefreshClaude applies the OAuth rotation and optional profile updates together.
 func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, client *http.Client, exchange func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error)) (*cliproxyauth.Auth, error) {
+	legacyRefreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
 	refreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token")
 	if refreshToken == "" {
-		refreshToken = claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
+		refreshToken = legacyRefreshToken
 	}
 	if refreshToken == "" {
 		return auth, nil
@@ -34,6 +35,9 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
+	if legacyRefreshToken == refreshToken && td.RefreshToken != refreshToken {
+		claudeauth.StoreMetadataString(&auth.Metadata, "refreshToken", td.RefreshToken)
+	}
 	// Profile fields are optional when token rotation succeeds but the follow-up
 	// profile lookup fails. Never erase the previously resolved credential identity.
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)
