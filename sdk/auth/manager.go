@@ -178,13 +178,14 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 	}
 	applyLoginProxyToRecord(record, loginProxyURL)
 
+	if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok && cfg != nil {
+		ts.PrepareLoginRefreshExpiry(cfg.AuthDir, record)
+	}
 	savedPath, err := m.store.Save(coreauth.WithAuthCreationIntent(ctx), record)
 	if err != nil {
 		return record, "", err
 	}
-	if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok && cfg != nil {
-		ts.RecordLoginRefreshExpiry(cfg.AuthDir, record.ID)
-	}
+
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {
 			return record, "", fmt.Errorf("cliproxy auth: canonical Claude credential was not persisted; legacy credential retained")

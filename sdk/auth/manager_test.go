@@ -500,6 +500,29 @@ func TestManagerLogin_MultipleOrganizationsSharingEmailCoexist(t *testing.T) {
 	}
 }
 
+func TestManagerLogin_ClaudeExpiryAfterReopeningFileStore(t *testing.T) {
+	dir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	for _, deadline := range []string{"2030-01-02T03:04:05.123456789Z", ""} {
+		storage := &claudeauth.ClaudeTokenStorage{RefreshToken: "fixture-grant", RefreshTokenExpiresAt: deadline}
+		record := &coreauth.Auth{ID: "claude.json", FileName: "claude.json", Provider: "claude", Storage: storage}
+		login := NewManager(store, &dummyAuthenticator{provider: "claude", record: record})
+		if _, _, err := login.Login(t.Context(), "claude", &config.Config{AuthDir: dir}, nil); err != nil {
+			t.Fatal(err)
+		}
+		reopened := NewFileTokenStore()
+		reopened.SetBaseDir(dir)
+		saved, err := reopened.List(t.Context())
+		if err != nil || len(saved) != 1 {
+			t.Fatalf("reopened store returned %d credentials: %v", len(saved), err)
+		}
+		if got := claudeauth.KnownRefreshExpiry(dir, saved[0]); got != deadline {
+			t.Fatalf("reopened login deadline = %q, want %q", got, deadline)
+		}
+	}
+}
+
 func TestManagerLogin_ClaudeReloginDoesNotRestoreStalePlanMetadata(t *testing.T) {
 	authDir := t.TempDir()
 	store := NewFileTokenStore()

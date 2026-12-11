@@ -321,7 +321,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
-	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	updatedAuth, committed, errModify := h.authManager.ModifyWithPersistence(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) (bool, error) {
 		v8 := c.GetBool(ConfigV8ContextKey)
 		wasClaude := v8 && (strings.EqualFold(strings.TrimSpace(current.Provider), "claude") || strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude"))
 		tokenEdit, typeEdited := false, false
@@ -330,7 +330,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			for key := range req {
 				root, _, nested := strings.Cut(key, ".")
 				switch coreauth.CanonicalCredentialMetadataKey(strings.TrimSpace(root)) {
-				case claudeauth.RefreshExpiryField:
+				case claudeauth.RefreshExpiryField, claudeauth.RefreshExpiryProofField:
 					if wasClaude {
 						delete(req, key)
 					}
@@ -343,7 +343,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			if len(req) != fields {
 				patch, errPatch = sdkAuth.ParseCredentialFieldPatch(req)
 				if errPatch != nil {
-					return errPatch
+					return false, errPatch
 				}
 			}
 		}
@@ -351,10 +351,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		current.UpdatedAt = time.Now()
 		changedClaudeProvider := typeEdited && wasClaude != strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude")
 		if tokenEdit || changedClaudeProvider {
-			claudeauth.SetRefreshExpiry(current, "")
-			_ = claudeauth.ForgetRefreshExpiry(h.currentHandlerAuthDir(), current.ID)
+			claudeauth.ClearRefreshExpiry(current)
+			return current.AuthSourceKind() == coreauth.AuthSourceFile, nil
 		}
-		return nil
+		return false, nil
 	})
 	if errPatch != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
@@ -685,14 +685,15 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				return "", fmt.Errorf("post-auth hook failed: %w", errHook)
 			}
 		}
+		if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok {
+			ts.PrepareLoginRefreshExpiry(h.currentHandlerAuthDir(), record)
+		}
 		savedPath, errSave = store.Save(coreauth.WithAuthCreationIntent(ctx), record)
 		if errSave != nil {
 			return savedPath, errSave
 		}
 	}
-	if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok {
-		ts.RecordLoginRefreshExpiry(h.currentHandlerAuthDir(), record.ID)
-	}
+
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {
 			return "", fmt.Errorf("canonical Claude credential was not persisted; legacy credential retained")
