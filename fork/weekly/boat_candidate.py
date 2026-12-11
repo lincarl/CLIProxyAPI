@@ -16,6 +16,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -39,6 +40,10 @@ class Failure(Exception):
     pass
 
 
+class TransportFailure(Failure):
+    pass
+
+
 class Interrupted(Exception):
     pass
 
@@ -48,12 +53,24 @@ def require(condition, reason):
         raise Failure(reason)
 
 
+def note(message):
+    with contextlib.suppress(OSError):
+        os.write(2, (message + "\n").encode("utf-8", "replace"))
+
+
+def launcher_pin(value):
+    if not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise argparse.ArgumentTypeError("expected a lowercase SHA-256 digest")
+    return value
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for key, validator in PIN_TYPES.items():
         parser.add_argument("--" + key.replace("_", "-"), required=True, type=validator)
     parser.add_argument("--output", required=True, type=builder.private_empty_dir)
     parser.add_argument("--snapshot-id", required=True, type=uuid.UUID)
+    parser.add_argument("--launcher-sha256", required=True, type=launcher_pin)
     args = parser.parse_args(argv)
     if args.tag == args.patch_base_tag and args.upstream_commit != args.patch_base_commit:
         parser.error("the same tag cannot pin two different commits")
@@ -67,7 +84,7 @@ def remaining(deadline):
 
 
 def timeout(signum, frame):
-    raise Failure("Boat operation timed out")
+    raise TransportFailure("Boat operation timed out")
 
 
 def interrupt(signum, frame):
@@ -102,11 +119,20 @@ class Boat:
                 else:
                     raw = proc.stdout.read(JSON_LIMIT + 1)
                     require(len(raw) <= JSON_LIMIT, "oversized Boat response")
-                require(proc.wait() == 0, f"Boat {args[0]} failed")
+                code = proc.wait()
+                status_read = args[0] == "exec" and "--status" in args
+                if code and status_read and not raw.strip():
+                    raise TransportFailure("Boat exec failed")
+                if code and not status_read:
+                    raise Failure(f"Boat {args[0]} failed")
                 if not events and args[0] != "delete":
                     response = json.loads(raw)
-                    require(isinstance(response, dict) and response.get("ok") is not False,
-                            f"invalid Boat {args[0]} response")
+                    require(isinstance(response, dict), f"invalid Boat {args[0]} response")
+                    if code or response.get("ok") is False:
+                        if status_read and (response.get("retryable") is True
+                                            or response.get("status") in (408, 429, 500, 502, 503, 504)):
+                            raise TransportFailure("Boat exec failed")
+                        raise Failure(f"Boat {args[0]} failed")
                     return response
             finally:
                 proc.kill()
@@ -129,6 +155,12 @@ class Boat:
             require(box == self.box, "Boat creation events disagree on the clone ID")
             self.ready = kind == "ready"
 
+    def run_sandboxes(self):
+        rows = self.call("list", "--all", "--label", "run=" + self.run_id, seconds=15)["sandboxes"]
+        require(isinstance(rows, list) and all(isinstance(r, dict) and isinstance(r.get("id"), str)
+                and SANDBOX_ID.fullmatch(r["id"]) for r in rows), "invalid Boat sandbox list")
+        return rows
+
     @contextlib.contextmanager
     def clone(self, snapshot):
         self.check_snapshot(snapshot)
@@ -146,7 +178,7 @@ class Boat:
             original_failure = sys.exc_info()[0] is not None
             try:
                 if self.box is None:
-                    rows = self.call("list", "--all", "--label", "run=" + self.run_id, seconds=15)["sandboxes"]
+                    rows = self.run_sandboxes()
                     matches = [r for r in rows if r.get("name") == self.name
                                and r.get("labels", {}).get("run") == self.run_id
                                and r["labels"].get("project") == "cliproxyapi"]
@@ -154,20 +186,23 @@ class Boat:
                     box = matches[0]["id"]
                     require(isinstance(box, str) and SANDBOX_ID.fullmatch(box), "invalid Boat clone ID")
                     self.box = box
-                self.call("delete", self.box, "--yes")
+                # Boat can accept deletion before the CLI loses its response.
+                with contextlib.suppress(Failure):
+                    self.call("delete", self.box, "--yes", seconds=20)
+                require(all(row["id"] != self.box for row in self.run_sandboxes()), "Boat clone still listed")
             except Exception:
-                print(f"Boat cleanup unconfirmed for {self.name} ({self.box or 'ID unknown'}), TTL 3600s",
-                      file=sys.stderr)
+                note(f"Boat cleanup unconfirmed for {self.name} ({self.box or 'ID unknown'}), TTL 3600s")
                 if not original_failure:
                     raise Failure("Boat cleanup unconfirmed") from None
 
-    def build(self, pins, hashes):
-        command = shlex.join(["env", "PATH=/usr/bin:/bin", "find", TOOLS, "-type", "f", "-name", "build_candidate.py",
-                              "-printf", "builder\\n", "-execdir", "sha256sum", "--", *hashes, ";"])
+    def build(self, pins, hashes, launcher_sha256):
+        command = shlex.join(["cd", TOOLS]) + " && " + shlex.join(["/usr/bin/sha256sum", "--", *hashes, "run-weekly-builder"])
         check = self.call("exec", self.box, "--timeout", "30", "--", command)
-        expected = "builder\n" + "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
-        require(type(check.get("exitCode")) is int and check["exitCode"] == 0 and check["stdout"] == expected,
+        expected = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+        require(type(check.get("exitCode")) is int and check["exitCode"] == 0 and check["stdout"].startswith(expected),
                 "remote builder files differ from the trusted copies")
+        require(check["stdout"] == expected + f"{launcher_sha256}  run-weekly-builder\n",
+                "remote launcher SHA-256 differs from the controller pin")
         args = [s for k, v in pins.items() for s in ("--" + k.replace("_", "-"), v)]
         launch = shlex.join(["timeout", "--kill-after=15", "2700", f"{TOOLS}/run-weekly-builder",
                              *args, "--output", REMOTE])
@@ -177,27 +212,35 @@ class Boat:
         process = start.get("processId", pid)
         require(type(pid) is int and pid > 0 and type(process) is int and process > 0, "invalid Boat process ID")
         end = min(self.deadline, time.monotonic() + 2760)
+        retried = False
         while True:
-            status = self.call("exec", self.box, "--status", str(process), seconds=min(45, remaining(end)))
+            try:
+                status = self.call("exec", self.box, "--status", str(process), seconds=min(45, remaining(end)))
+            except TransportFailure:
+                if retried:
+                    raise
+                retried = True
+                time.sleep(min(1, remaining(end)))
+                continue
             require(type(status.get("pid")) is int and status["pid"] == pid
                     and status.get("processId", process) == process,
                     "Boat returned status for a different process")
             if status["running"] is False:
                 require(status["status"] == "exited" and status.get("finishedAt") and type(status["exitCode"]) is int,
                         "Boat did not confirm the process exit")
-                return status["exitCode"]
+                return status
             require(status["running"] is True and status["status"] == "running", "Boat lost the builder process")
             time.sleep(min(10, remaining(end)))
 
-    def get(self, name, dest, limit, *, digest=None, size=None):
+    def get(self, name, dest, limit, *, digest=None, size=None, seconds=300):
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         available = shutil.disk_usage(dest.parent).free - FREE_RESERVE
         limit = min(limit, available)
         require(limit > 0 and (size is None or 0 < size <= limit), f"insufficient space or size limit for {name}")
         if size is not None:
             limit = size
-        part = dest.with_name("." + dest.name + ".part")
-        try:
+        with tempfile.TemporaryDirectory(prefix=".boat-get-", dir=dest.parent) as folder:
+            part = Path(folder) / "download"
             # RLIMIT_FSIZE also applies to the CLI's own local state files.
             file_limit = min(available, max(limit, 1 << 20))
             soft_limit, _ = resource.getrlimit(resource.RLIMIT_FSIZE)
@@ -205,7 +248,7 @@ class Boat:
                 file_limit = min(file_limit, soft_limit)
             try:
                 response = self.call("files", "get", self.box, f"{REMOTE}/{name}", str(part),
-                                     file_limit=file_limit, seconds=300)
+                                     file_limit=file_limit, seconds=seconds)
             except Failure as err:
                 raise Failure(f"Boat download failed for {name}: {err}") from None
             info = part.lstat()
@@ -216,8 +259,6 @@ class Boat:
                 require(builder.sha256_file(part) == digest, f"downloaded {name} differs from the receipt")
             part.chmod(0o600)
             part.replace(dest)
-        finally:
-            part.unlink(missing_ok=True)
 
 
 def sha256(value):
@@ -255,6 +296,12 @@ def candidate(boat, out, pins, hashes):
     path = out / "boat-receipt.json"
     boat.get("receipt.json", path, JSON_LIMIT)
     receipt = json.loads(path.read_bytes())
+    upstream, patch = receipt["upstream"], receipt["patch"]
+    require(receipt["tag"] == upstream["tag"] == pins["tag"] and upstream["commit"] == pins["upstream_commit"]
+            and upstream["repository"] == builder.OFFICIAL_URL and patch["repository"] == builder.FORK_URL
+            and patch["ref"] == pins["patch_ref"] and patch["tip"] == pins["patch_tip"]
+            and patch["base_tag"] == pins["patch_base_tag"] and patch["base_commit"] == pins["patch_base_commit"],
+            "receipt upstream or patch pins disagree with the requested build")
     require(receipt["build"]["builder_files"] == hashes, "receipt identifies a different builder")
     commit = receipt["candidate"]["commit"]
     require(isinstance(commit, str) and builder.SHA_RE.fullmatch(commit), "invalid candidate commit")
@@ -262,6 +309,8 @@ def candidate(boat, out, pins, hashes):
     record = receipt["archive"]
     require(record["file"] == archive and type(record["size"]) is int and 0 < record["size"] <= ARCHIVE_LIMIT,
             "unexpected candidate archive name or size")
+    require(receipt["candidate"]["bundle"] == "candidate.bundle", "unexpected candidate bundle name")
+    boat.get("candidate.bundle", out / "candidate.bundle", 128 << 20, digest=sha256(receipt["candidate"]["bundle_sha256"]))
     for lane, tested_commit in (("stock", pins["upstream_commit"]), ("patched", commit)):
         collect_go_tests(boat, out, lane, tested_commit, receipt["lanes"][lane]["go_test"])
     name = "patched/checked/tested/CLIProxyAPI"
@@ -269,18 +318,70 @@ def candidate(boat, out, pins, hashes):
     boat.get(archive, out / archive, ARCHIVE_LIMIT, digest=sha256(record["sha256"]), size=record["size"])
 
 
-def diagnostics(boat, out, stage):
-    lanes = {"stock": ("stock",), "replay": ("stock",),
-             "patched": ("stock", "patched"), "package": ("stock", "patched")}
-    files = {"go-test.exit": builder.READ_LIMITS["exit"], "go-test.log": builder.READ_LIMITS["go-test.log"],
-             "go-test-netcheck.json": JSON_LIMIT, "checked/contract/contract.json": JSON_LIMIT}
-    for lane in lanes.get(stage, ()):
-        for file, limit in files.items():
-            name = f"{lane}/{file}"
+def diagnostics(boat, out, stage, command):
+    end = min(boat.deadline, time.monotonic() + 60)
+    tail = []
+    for stream in ("stdout", "stderr"):
+        data = command.get(stream)
+        if isinstance(data, str) and data:
+            tail.append(f"{stream}\n" + builder.clip(data[-8192:], 8192))
+    if tail:
+        (out / "boat-command.log").write_text("\n".join(tail) + "\n")
+    lanes = {"verify": (), "stock": ("stock",), "replay": ("stock",)}.get(stage, ("stock", "patched"))
+    files = ["logs/git.log", "logs/docker.log"]
+    for lane in lanes:
+        files.extend([f"{lane}/{name}" for name in ("checked/build/build.log", "checked/build/gofmt.log",
+                      "checked/contract/contract.log", "checked/contract/contract.json", "go-test.exit",
+                      "go-test-retry.exit", "go-test-netcheck.json", "go-test-retry-netcheck.json")])
+        files.extend((f"logs/{lane}-checked.log", f"logs/{lane}-tests-image.log"))
+    if stage == "package" or stage is None:
+        files.append("logs/runtime-image.log")
+    for lane in lanes:
+        files.extend((f"{lane}/go-test.log", f"{lane}/go-test-retry.log"))
+    budget = 1 << 30
+    for name in files:
+        if time.monotonic() >= end or budget <= 0:
+            break
+        dest = out / name
+        if dest.exists():
+            continue
+        limit = builder.READ_LIMITS["go-test.log"] if name.endswith(("/go-test.log", "/go-test-retry.log")) else JSON_LIMIT
+        try:
+            boat.get(name, dest, min(limit, budget), seconds=min(15, remaining(end)))
+            budget -= dest.stat().st_size
+        except (Failure, OSError, ValueError, subprocess.SubprocessError):
+            note(f"Boat diagnostic unavailable: {name}")
+
+
+def build_output(boat, out, pins, hashes, command):
+    code = command["exitCode"]
+    stage = None
+    status = None
+    try:
+        if code in (124, 137):
+            with contextlib.suppress(Failure, OSError, ValueError, subprocess.SubprocessError):
+                boat.get("result.json", out / "boat-result.json", JSON_LIMIT, seconds=10)
+            raise Failure(f"remote builder exited {code}: {builder.describe(code)}")
+        remote_result = out / "boat-result.json"
+        boat.get("result.json", remote_result, JSON_LIMIT)
+        result = json.loads(remote_result.read_bytes())
+        require(result["inputs"] == pins and result["status"] in builder.EXIT_CODES and type(result["exit_code"]) is int
+                and result["exit_code"] == code == builder.EXIT_CODES[result["status"]],
+                "builder result disagrees with pins or process exit")
+        stage = result["stage"]
+        if result["status"] == "candidate":
+            candidate(boat, out, pins, hashes)
+        status = result["status"]
+        return status
+    finally:
+        if status != "candidate" and sys.exc_info()[0] is not Interrupted:
             try:
-                boat.get(name, out / name, limit)
-            except (Failure, OSError, ValueError):
-                print(f"Boat diagnostic unavailable: {name}", file=sys.stderr)
+                diagnostics(boat, out, stage, command)
+            except Interrupted:
+                if status is not None:
+                    raise
+            except (Failure, OSError, ValueError, TypeError, subprocess.SubprocessError):
+                note("Could not finish saving Boat diagnostics")
 
 
 def main(argv=None):
@@ -295,29 +396,18 @@ def main(argv=None):
         boat = Boat()
         hashes = {name: builder.sha256_file(HERE / name) for name in builder.BUILDER_FILES}
         with boat.clone(args.snapshot_id):
-            code = boat.build(pins, hashes)
-            remote_result = out / "boat-result.json"
-            boat.get("result.json", remote_result, JSON_LIMIT)
-            result = json.loads(remote_result.read_bytes())
-            status = result["status"]
-            require(result["inputs"] == pins and status in builder.EXIT_CODES and type(result["exit_code"]) is int
-                    and result["exit_code"] == code == builder.EXIT_CODES[status],
-                    "builder result disagrees with pins or process exit")
-            if status == "candidate":
-                candidate(boat, out, pins, hashes)
-            else:
-                diagnostics(boat, out, result["stage"])
+            command = boat.build(pins, hashes, args.launcher_sha256)
+            status = build_output(boat, out, pins, hashes, command)
         if status == "candidate":
             (out / "boat-receipt.json").replace(out / "receipt.json")
-        remote_result.replace(out / "result.json")
+        (out / "boat-result.json").replace(out / "result.json")
         print(status)
-        return code
+        return command["exitCode"]
     except (Failure, Interrupted, OSError, subprocess.SubprocessError, ValueError, KeyError,
             TypeError, AttributeError, RecursionError) as err:
         signal.alarm(0)
         reason = (str(err) if isinstance(err, (Failure, Interrupted))
                   else f"invalid Boat response or local I/O ({type(err).__name__})")
-        print(reason, file=sys.stderr)
         result = dict(status="error", exit_code=1, stage="boat", reason=reason, details={}, inputs=pins,
                       finished=datetime.datetime.now(datetime.timezone.utc).isoformat())
         part = out / ".result.part"
@@ -325,7 +415,8 @@ def main(argv=None):
             part.write_text(json.dumps(result) + "\n")
             part.replace(out / "result.json")
         except OSError:
-            print("Cannot save result.json in the output directory", file=sys.stderr)
+            note("Cannot save result.json in the output directory")
+        note(reason)
         return 1
     finally:
         signal.alarm(0)

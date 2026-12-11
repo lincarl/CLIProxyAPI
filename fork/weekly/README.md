@@ -94,7 +94,8 @@ official and fork repository URLs are fixed in the script.
 
 The private controller launcher can select `boat_candidate.py` for the
 Sunday build. Pass the same six pins and private `--output` folder shown
-above, plus `--snapshot-id <approved UUID>`. Supply a trusted `PATH` with
+above, plus `--snapshot-id <approved UUID>` and
+`--launcher-sha256 <approved lowercase SHA-256>`. Supply a trusted `PATH` with
 the Boat CLI and a private `HOME` where that CLI already has its key.
 Keep `cfg.builder` pointing at `build_candidate.py` for manual recovery.
 Select the Boat launcher through `cfg.boat_builder` when enabled.
@@ -103,10 +104,14 @@ The adapter checks that the personal account's named snapshot
 `cliproxyapi-builder-base` resolves to the approved UUID before and after
 creating one private, default-size clone. The approved snapshot supplies
 `/home/user/cliproxyapi-builder/run-weekly-builder`, Docker and the isolated
-test network described above. Keep one copy of `build_candidate.py` in the
-launcher's directory or a subdirectory, with its four supporting files
-beside it. The controller checks all five SHA-256 values against its copies
-before starting the launcher. Each Boat command disables CLI updates
+test network described above. Keep `build_candidate.py` and its four
+supporting files beside the launcher. Before execution, the controller
+checks those five files against its copies and the launcher against the
+separately approved digest. Boat accepts the saved name for cloning,
+rejects the UUID as a clone source, and omits the source UUID from clone
+information. These checks rely on Boat and the account owner controlling
+the template throughout creation. They cannot attest to an immutable clone
+source. Each Boat command disables CLI updates
 and uses the production API in personal scope. The clone receives no account
 environment or hosted ports. Commands and downloads use the Boat API.
 
@@ -125,26 +130,38 @@ copies the archive as opaque bytes. The controller then applies its existing
 receipt, image and promotion checks. Manual recovery with
 `promote_candidate.py` requires both lanes to pass on their first run.
 
-The local candidate output contains `result.json`, `receipt.json`, the
-archive, both lanes' `go-test.log` and `go-test.exit`, and
+The adapter checks the receipt's upstream and patch pins before fetching
+candidate artifacts. The local output contains `result.json`, `receipt.json`,
+the digest-verified Git history in `candidate.bundle`, the archive, both lanes' `go-test.log` and `go-test.exit`, and
 `patched/checked/tested/CLIProxyAPI`. A lane that repeated also keeps
-`go-test-retry.log` and `go-test-retry.exit`. Each download uses a private
-partial file. Limits are 16 MiB per JSON file, 1 GiB per Go log, 512 MiB for the
-binary and 2 GiB for the archive. The adapter reserves 256 MiB of free disk
+`go-test-retry.log` and `go-test-retry.exit`. Each download uses its own
+private temporary directory for the file and any partials the CLI creates.
+Limits are 16 MiB per JSON file, 128 MiB for the bundle, 1 GiB per Go log,
+512 MiB for the binary and 2 GiB for the archive. The adapter reserves 256 MiB of free disk
 space and allows at most five minutes per download within its 55-minute
 work budget. It reserves another 45 seconds for cleanup.
 
-On a builder hold or failure, the adapter preserves the builder's result
-and copies available Go and contract diagnostics from the lanes reached.
+On a builder hold or failure, the adapter preserves the builder's result.
+After a completed build, a failure in the builder or in local validation
+also collects available Git, Docker, gofmt, build, contract and Go test
+logs, including repeat logs. The adapter spends up to 60 seconds collecting
+diagnostics and retains up to 1 GiB of additional log files.
+`boat-command.log` holds up to 8 KiB per command output
+stream when available. Exit 124 identifies a timeout and 137 a killed
+builder. A transient process-status read can be retried once per build.
 On an adapter failure it exits 1 and records the reason at stage `boat`.
 Downloaded originals may remain as `boat-result.json` and
 `boat-receipt.json` for diagnosis. It publishes the final candidate result
-only after the required downloads, verification and clone deletion request
-succeed. It never retries creation or falls back to a controller build.
+only after the required downloads and verification succeed and the clone
+disappears from the run's sandbox list. It never retries creation or launch
+or falls back to a controller build.
 
 Cleanup uses the validated ID from the creation event. If the event was
 lost, the adapter looks up the unique run label and checks the exact name
-and project label before requesting deletion by ID. An unconfirmed cleanup
+and project label before requesting deletion by ID. After requesting
+deletion it checks the exact ID against all sandbox states for that run
+label. Its absence completes cleanup while Boat handles storage erasure.
+An unconfirmed cleanup
 prints the run name and any known ID. The one-hour clone lifetime and
 disabled snapshots bound a run whose controller is killed.
 

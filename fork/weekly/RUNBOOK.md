@@ -113,7 +113,7 @@ The promotion helper asks for both values, so a later change to the output
 folder cannot pass as the trusted build.
 
 For Boat builds, use the same release and patch pins with the approved
-snapshot UUID. The controller's build log records the unique clone name
+snapshot UUID and launcher SHA-256. The controller's build log records the unique clone name
 and its ID as soon as Boat reports it. If the result has stage `boat`,
 check its reason and that log. The adapter's input, output and cleanup
 rules are in [Build on Boat](README.md#build-on-boat).
