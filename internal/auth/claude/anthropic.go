@@ -15,6 +15,8 @@ type ClaudeTokenData struct {
 	AccessToken string `json:"access_token"`
 	// RefreshToken is used to obtain new access tokens.
 	RefreshToken string `json:"refresh_token"`
+
+	RefreshTokenExpiresAt string `json:"refresh_token_expires_at,omitempty"`
 	// Email is the Anthropic account email.
 	Email string `json:"email"`
 	// AccountUUID identifies the Anthropic account returned by OAuth.

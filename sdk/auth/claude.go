@@ -204,6 +204,9 @@ waitForCallback:
 	metadata := map[string]any{
 		"email": tokenStorage.Email,
 	}
+	if tokenStorage.RefreshTokenExpiresAt != "" {
+		metadata[claude.RefreshExpiryField] = tokenStorage.RefreshTokenExpiresAt
+	}
 	if tokenStorage.AccountUUID != "" {
 		metadata["account_uuid"] = tokenStorage.AccountUUID
 	}

@@ -122,6 +122,10 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	nameFilter := strings.TrimSpace(c.Query("name"))
 	authIndexFilter := strings.TrimSpace(c.Query("auth_index"))
 	h.mu.Lock()
+	authDir := ""
+	if h.cfg != nil {
+		authDir = h.cfg.AuthDir
+	}
 	host := h.pluginHost
 	h.mu.Unlock()
 	quota := authFileQuotaContext{v8: c.GetBool(ConfigV8ContextKey)}
@@ -131,6 +135,22 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	auths := h.authManager.List()
 	observedAt := time.Now().UTC()
 	cooldownsKnown := !h.authManager.HomeEnabled()
+	listEntry := func(auth *coreauth.Auth) gin.H {
+		entry := h.buildAuthFileEntry(auth, quota)
+		if entry == nil {
+			return nil
+		}
+		entry["cooldowns"] = nil
+		if cooldownsKnown {
+			entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
+		}
+		if quota.v8 && claudeWarningEligible(auth) {
+			if deadline := claude.KnownRefreshExpiry(authDir, auth); deadline != "" {
+				entry[claude.RefreshExpiryField] = deadline
+			}
+		}
+		return entry
+	}
 	if pagination.enabled {
 		matching := make([]*coreauth.Auth, 0, len(auths))
 		for _, auth := range auths {
@@ -146,11 +166,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		start, end := pagination.bounds(total)
 		files := make([]gin.H, 0, end-start)
 		for _, auth := range matching[start:end] {
-			if entry := h.buildAuthFileEntry(auth, quota); entry != nil {
-				entry["cooldowns"] = nil
-				if cooldownsKnown {
-					entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
-				}
+			if entry := listEntry(auth); entry != nil {
 				files = append(files, entry)
 			}
 		}
@@ -162,11 +178,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		if !matchesAuthFileLookup(auth, nameFilter, authIndexFilter) {
 			continue
 		}
-		if entry := h.buildAuthFileEntry(auth, quota); entry != nil {
-			entry["cooldowns"] = nil
-			if cooldownsKnown {
-				entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
-			}
+		if entry := listEntry(auth); entry != nil {
 			files = append(files, entry)
 		}
 	}
@@ -1037,6 +1049,25 @@ func authProjectID(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+func claudeWarningEligible(auth *coreauth.Auth) bool {
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || auth.Disabled || auth.Status == coreauth.StatusDisabled || auth.AuthKind() != coreauth.AuthKindOAuth {
+		return false
+	}
+	switch auth.AuthSourceKind() {
+	case coreauth.AuthSourceConfig, coreauth.AuthSourceMemory:
+		return false
+	}
+	// A file watcher may label explicit API-key files as OAuth at runtime.
+	for _, kind := range []string{auth.Attributes[coreauth.AttributeAuthKind], metadataStringValue(auth.Metadata, coreauth.AttributeAuthKind)} {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "", "oauth", "oauth2":
+		default:
+			return false
+		}
+	}
+	return strings.TrimSpace(auth.Attributes[coreauth.AttributeAPIKey]) == "" && metadataStringValue(auth.Metadata, coreauth.AttributeAPIKey) == "" && !claude.HasSetupTokenMetadata(auth)
 }
 
 func authClaudePlanMetadata(auth *coreauth.Auth) (string, string) {

@@ -18,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -325,7 +326,8 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	h.v8AuthUploadMu.Lock()
 	defer h.v8AuthUploadMu.Unlock()
 
-	dst := filepath.Join(h.currentHandlerAuthDir(), filepath.Base(name))
+	authDir := h.currentHandlerAuthDir()
+	dst := filepath.Join(authDir, filepath.Base(name))
 	if !filepath.IsAbs(dst) {
 		if abs, errAbs := filepath.Abs(dst); errAbs == nil {
 			dst = abs
@@ -342,6 +344,13 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 
+	for _, auth := range auths {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			if err := claude.ForgetRefreshExpiry(authDir, auth.ID); err != nil && metadataStringValue(auth.Metadata, claude.RefreshExpiryField) != "" {
+				return fmt.Errorf("cannot invalidate the previous Claude refresh deadline: %w", err)
+			}
+		}
+	}
 	if errWrite := h.writeAuthFileBytesV8(dst, data, needCodexLock); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
