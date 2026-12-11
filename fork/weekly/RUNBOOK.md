@@ -46,9 +46,11 @@ gate that stops it.
 
 ## Schedule
 
-- On Sunday, a separate run updates only the Claude app (`--claude-only`). It syncs fork `main`, reads the official latest release,
-  builds a candidate when the release, its commit or the approved patch tip
-  changed, promotes it and reports.
+- On Sunday, a separate run updates only the Claude app (`--claude-only`).
+  It syncs fork `main` and reads the official latest release. It builds and
+  promotes a candidate for a newer release or a newly approved patch tip, and
+  reports. When the deployed tag now points to another commit, it refuses and
+  builds nothing.
 - The Saturday maintenance run never changes the Claude app. It reports it as
   held. The Codex app runs the stock official image and updates in the
   Saturday run like the other apps.
@@ -201,9 +203,13 @@ build in place of a new one.
 ```
 
 Run it with `-I`, which it requires, so that no environment variable or user
-folder changes what it imports. It loads every module from source through an
-empty private cache folder, so a stale `.pyc` next to the updater is never
-used. Without `--apply` it only reads. It refuses unless all of these hold:
+folder changes what it imports. It loads exactly the two updater modules,
+`cliproxyapi_claude_lane.py` and `truenas_weekly_apps.py`, from their source
+bytes and never from bytecode, so a stale `.pyc` next to them is never used.
+It does not put the updater folder on the import path, so any other module in
+that folder cannot be imported, and an updater that imports one is refused.
+Third-party packages come from the updater's interpreter. Without `--apply`
+it only reads. It refuses unless all of these hold:
 
 - the output folder is reached without symlinks, belongs to the operator
   account and is closed to group and others, and every file it reads is a
@@ -281,8 +287,9 @@ python3 -I -B <reviewed copy of sync_recovery_compose.py> \
 Without `--apply` it only reads. It requires that the container runs and
 that its image ID is exactly `--new`, and that the file is a regular file
 reached without symlinks and not hard linked. It reads the file with PyYAML's
-safe loader and refuses repeated keys, anchors and aliases. The file must have
-exactly one service, with no `build` and with an `image` written as a plain or
+safe loader and refuses repeated keys, anchors, aliases, merge keys (`<<`) and
+a top-level `include`. The file must have exactly one service, with no `build`
+or `extends` and with an `image` written as a plain or
 quoted string equal to `--old`. Text that only looks like an image line, such
 as one inside an environment value or a block scalar, is never changed. After
 the edit it reads the result again and requires that only the service image

@@ -22,12 +22,13 @@ updater reported a failure or did not take the candidate. 2 invalid arguments.
 
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import stat
 import sys
-import tempfile
 from pathlib import Path
 
 PIN_KEYS = ("patch_ref", "patch_tip", "patch_base_tag", "patch_base_commit")
@@ -109,7 +110,24 @@ def field(value, *keys):
     return value
 
 
-def verify(args, pycache):
+class SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname):
+        source = read(os.path.dirname(self.path), os.path.basename(self.path))
+        return compile(source, self.path, "exec", dont_inherit=True)
+
+
+def load_source(folder, name):
+    """Import folder/name.py from its source bytes under name, never from bytecode, and register it in
+    sys.modules so that the updater's own `import cliproxyapi_claude_lane` finds it."""
+    path = os.path.join(folder, name + ".py")
+    loader = SourceOnlyLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_file_location(name, path, loader=loader))
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def verify(args):
     require(sys.flags.isolated, "run this with python3 -I, so that no environment variable or user folder changes imports")
     output = args.output
     info = protected(output, "--output")
@@ -122,17 +140,11 @@ def verify(args, pycache):
         info = os.lstat(os.path.join(args.adapter_dir, name))
         require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
                 f"{name} in --adapter-dir is not a regular file that only its owner can change")
-    # An empty private cache folder makes every later import, dependencies included, compile from source
-    # instead of loading a .pyc that someone could have placed next to it.
-    sys.pycache_prefix, sys.dont_write_bytecode = pycache, True
-    sys.path.insert(0, args.adapter_dir)
     try:
-        import cliproxyapi_claude_lane as lane
-        import truenas_weekly_apps as updater
+        lane = load_source(args.adapter_dir, "cliproxyapi_claude_lane")
+        updater = load_source(args.adapter_dir, "truenas_weekly_apps")
     except Exception as err:
         raise Refused(f"the updater modules cannot be imported: {type(err).__name__}: {err}")
-    for module in (lane, updater):
-        require(os.path.dirname(module.__file__) == args.adapter_dir, f"{module.__name__} was not loaded from --adapter-dir")
     missing = [name for name in LANE_API if not callable(getattr(lane, name, None))]
     missing += [name for name in ("main",) if not callable(getattr(updater, name, None))]
     missing += [name for name in ("CLAUDE_LANE_CONFIG",) if not hasattr(updater, name)]
@@ -233,15 +245,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.apply and (args.archive_sha256 is None or args.receipt_sha256 is None):
         parser.error("--apply requires --archive-sha256 and --receipt-sha256")
-    with tempfile.TemporaryDirectory(prefix="promote-pycache-") as pycache:
-        try:
-            lane, updater, cfg, expected, production, files, summary = verify(args, pycache)
-        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as err:
-            print(f"refused: {type(err).__name__ + ': ' if not isinstance(err, Refused) else ''}{err}", file=sys.stderr)
-            return 3
-        print(json.dumps(summary))
-        sys.stdout.flush()
-        return promote(args, lane, updater, cfg, expected, production, files) if args.apply else 0
+    try:
+        lane, updater, cfg, expected, production, files, summary = verify(args)
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        print(f"refused: {type(err).__name__ + ': ' if not isinstance(err, Refused) else ''}{err}", file=sys.stderr)
+        return 3
+    print(json.dumps(summary))
+    sys.stdout.flush()
+    return promote(args, lane, updater, cfg, expected, production, files) if args.apply else 0
 
 
 if __name__ == "__main__":
