@@ -352,16 +352,16 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
-	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	updatedAuth, committed, errModify := h.authManager.ModifyWithPersistence(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) (bool, error) {
 		if !c.GetBool(ConfigV8ContextKey) {
-			return applyAuthFileFieldsPatch(current, req, requestRetryPatch)
+			return false, applyAuthFileFieldsPatch(current, req, requestRetryPatch)
 		}
 		wasClaude := strings.EqualFold(strings.TrimSpace(current.Provider), "claude") || strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude")
 		tokenEdit := false
 		if wasClaude {
 			for key := range req {
 				switch rootAuthFileField(key) {
-				case claudeauth.RefreshExpiryField:
+				case claudeauth.RefreshExpiryField, claudeauth.RefreshExpiryProofField:
 					delete(req, key)
 				case "refresh_token", "refreshToken":
 					tokenEdit = true
@@ -369,15 +369,15 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			}
 		}
 		if err := applyAuthFileFieldsPatch(current, req, requestRetryPatch); err != nil {
-			return err
+			return false, err
 		}
 		_, typeEdited := req["type"]
 		changedClaudeProvider := typeEdited && wasClaude != strings.EqualFold(metadataStringValue(current.Metadata, "type"), "claude")
 		if tokenEdit || changedClaudeProvider {
-			claudeauth.SetRefreshExpiry(current, "")
-			_ = claudeauth.ForgetRefreshExpiry(h.currentHandlerAuthDir(), current.ID)
+			claudeauth.ClearRefreshExpiry(current)
+			return current.AuthSourceKind() == coreauth.AuthSourceFile, nil
 		}
-		return nil
+		return false, nil
 	})
 	if errModify != nil {
 		var patchErr *authFileFieldPatchError
@@ -1250,14 +1250,15 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				return "", fmt.Errorf("post-auth hook failed: %w", errHook)
 			}
 		}
+		if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok {
+			ts.PrepareLoginRefreshExpiry(h.currentHandlerAuthDir(), record)
+		}
 		savedPath, errSave = store.Save(coreauth.WithAuthCreationIntent(ctx), record)
 		if errSave != nil {
 			return savedPath, errSave
 		}
 	}
-	if ts, ok := record.Storage.(*claudeauth.ClaudeTokenStorage); ok {
-		ts.RecordLoginRefreshExpiry(h.currentHandlerAuthDir(), record.ID)
-	}
+
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {
 			return "", fmt.Errorf("canonical Claude credential was not persisted; legacy credential retained")

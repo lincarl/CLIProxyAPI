@@ -172,10 +172,13 @@ type tokenResponse struct {
 	} `json:"account"`
 }
 
-type refreshLifetime time.Duration
+type refreshLifetime struct {
+	duration time.Duration
+	present  bool
+}
 
 func (l *refreshLifetime) UnmarshalJSON(raw []byte) error {
-	*l = 0
+	*l = refreshLifetime{present: true}
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		raw = bytes.TrimLeft(raw[1:len(raw)-1], "0")
 	}
@@ -184,16 +187,16 @@ func (l *refreshLifetime) UnmarshalJSON(raw []byte) error {
 	}
 	seconds, err := strconv.ParseUint(string(raw), 10, 64)
 	if err == nil && seconds <= math.MaxInt64/uint64(time.Second) {
-		*l = refreshLifetime(time.Duration(seconds) * time.Second)
+		l.duration = time.Duration(seconds) * time.Second
 	}
 	return nil
 }
 
 func (l refreshLifetime) expiresAt(receivedAt time.Time) string {
-	if l <= 0 {
+	if l.duration <= 0 {
 		return ""
 	}
-	return receivedAt.UTC().Add(time.Duration(l)).Format(time.RFC3339Nano)
+	return receivedAt.UTC().Add(l.duration).Format(time.RFC3339Nano)
 }
 
 // authorizationCodeExchangeRequest is the authorization-code exchange body.
@@ -675,6 +678,7 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 		Expire:           receivedAt.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 	tokenData.RefreshTokenExpiresAt = tokenResp.RefreshTokenExpiresIn.expiresAt(receivedAt)
+	tokenData.refreshLifetimePresent = tokenResp.RefreshTokenExpiresIn.present
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
 		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)

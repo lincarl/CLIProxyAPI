@@ -201,26 +201,32 @@ retain the corresponding business operation's fields.
 
 ### Claude subscription login expiry
 
-An enabled Claude OAuth credential in the manager-backed `GET /credentials` list
-can include `refresh_token_expires_at` as a UTC RFC3339 timestamp with optional
-fractional seconds. It comes from Anthropic’s positive `refresh_token_expires_in`
-on login or refresh. An ordinary refresh can rotate the token and keep a known
-deadline when Anthropic omits the lifetime. An absent field means the deadline
-is unknown. Disk-only listings omit it.
+The manager-backed `GET /credentials` list can report `refresh_token_expires_at`
+for an enabled Claude subscription OAuth login. When Anthropic supplies a positive
+`refresh_token_expires_in` on login or refresh, the gateway records the resulting
+UTC RFC3339 timestamp with fractional seconds when available. Only an omitted
+lifetime on a normal refresh carries a verified deadline through token rotation.
+An explicit zero or invalid lifetime clears it. An omitted date in the list
+means the deadline is unknown. Disk-only lists omit the date.
 
-The gateway keeps a local digest under `.claude-refresh-expiry/` in its auth
-directory to verify the credential ID, refresh token and deadline after a file
-watch or restart. Restoring those same values directly on the same gateway
-can reproduce the observation. Moving a credential JSON file alone to another
-gateway does not transfer it. If the gateway cannot verify the digest, it omits
-the deadline.
+On a single gateway with a persistent file auth directory, the credential holds
+the date and a signature for its ID, refresh token and date. The gateway keeps
+the signing key in `.claude-refresh-expiry/signing-key` under that directory.
+Creating the key requires hard-link support on the auth mount. The list omits
+the deadline when the key is unavailable, the date is unsigned or the
+refresh-token aliases conflict.
 
-A new login starts with its own lifetime. Uploading a credential through v8 or
-patching either refresh-token spelling clears its previous observation, even
-when the token is identical. The fields endpoint ignores a supplied deadline
-alongside editable fields and returns HTTP 400 for a deadline-only edit. A v8
-upload that includes a deadline fails if the gateway cannot invalidate the
-previous local observation.
+A new login starts with its own lifetime. A successful v8 credential upload
+removes the signature. A v8 fields edit touching either refresh-token spelling
+clears the observation even on an identical retry. The fields endpoint ignores
+caller-supplied dates and signatures alongside editable fields and returns HTTP
+400 when those are the only fields. If the file write fails and the original
+credential stays intact, its previous observation survives restart.
+
+Restoring the same signed values directly or through deprecated v0 on the same
+installation can reproduce the earlier deadline, including a byte-identical
+restore. Durable warnings are unsupported for shared directories, remote
+control and remote stores. PostgreSQL rebuilds the auth directory on startup.
 
 ## OAuth
 
