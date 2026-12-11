@@ -120,15 +120,16 @@ func TestManagerLogin_MigratesMatchingLegacyClaudeCredential(t *testing.T) {
 	targetPath := filepath.Join(authDir, targetFileName)
 
 	existing := map[string]any{
-		"type":              "claude",
-		"email":             "user@example.com",
-		"organization_uuid": "organization-a",
-		"account_uuid":      "account-a",
-		"access_token":      "old-token",
-		"prefix":            "team",
-		"proxy_url":         "http://127.0.0.1:8080",
-		"disabled":          true,
-		"weight":            float64(5),
+		"type":                     "claude",
+		"email":                    "user@example.com",
+		"organization_uuid":        "organization-a",
+		"account_uuid":             "account-a",
+		"access_token":             "old-token",
+		"refresh_token_expires_at": "2028-01-01T00:00:00Z",
+		"prefix":                   "team",
+		"proxy_url":                "http://127.0.0.1:8080",
+		"disabled":                 true,
+		"weight":                   float64(5),
 	}
 	raw, errMarshal := json.Marshal(existing)
 	if errMarshal != nil {
@@ -180,6 +181,9 @@ func TestManagerLogin_MigratesMatchingLegacyClaudeCredential(t *testing.T) {
 	var saved map[string]any
 	if errUnmarshal := json.Unmarshal(savedRaw, &saved); errUnmarshal != nil {
 		t.Fatalf("unmarshal migrated credential: %v", errUnmarshal)
+	}
+	if _, exists := saved["refresh_token_expires_at"]; exists {
+		t.Error("independent login inherited the previous grant deadline")
 	}
 	for key, want := range map[string]any{
 		"access_token": "new-token",
