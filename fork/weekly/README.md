@@ -6,6 +6,10 @@ and a JSON receipt. It never pushes, publishes, deploys or changes a Git
 remote. A separate weekly controller decides which release to build, and an
 independent step verifies the candidate before any release or deployment.
 
+[RUNBOOK.md](RUNBOOK.md) is the operator runbook: the weekly status, the
+commands, troubleshooting, and the helpers for promoting a verified build by
+hand and syncing the recovery Compose file.
+
 ## Requirements
 
 The controller needs Python 3 (the tests ran on 3.12 and 3.14), Git, GNU tar
@@ -335,8 +339,13 @@ for the two real failures and for crashes next to them.
 
 ```sh
 python3 -I -B fork/weekly/test_build_candidate.py
+python3 -I -B fork/weekly/test_promote_candidate.py
+python3 -I -B fork/weekly/test_sync_recovery_compose.py
 ```
 
 The tests build small Git repositories, reach them over `file://` by replacing
 the URL constants inside the test process, and replace Docker with a fake
-command. The real Docker path is not covered by them.
+command. The real Docker path is not covered by them. The promotion helper's
+tests run the builder the same way to get a real output folder, and use a
+small fake in place of the private updater. The recovery Compose tests use
+temporary files and a fake `docker`.
