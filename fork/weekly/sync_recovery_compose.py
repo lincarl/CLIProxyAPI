@@ -22,14 +22,11 @@ DOCKER_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 ACL_XATTRS = ("system.nfs4_acl_xdr", "system.posix_acl_access")
 CREATE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 STR_TAG = "tag:yaml.org,2002:str"
+MERGE_TAG = "tag:yaml.org,2002:merge"
 Meta = collections.namedtuple("Meta", "data uid gid mode xattrs")
 
 
 class Refused(Exception):
-    pass
-
-
-class AfterSwap(Exception):
     pass
 
 
@@ -127,7 +124,8 @@ def open_file(dfd, name):
 if yaml is not None:
     class UniqueKeyLoader(yaml.SafeLoader):
         def construct_mapping(self, node, deep=False):
-            self.flatten_mapping(node)
+            if any(key.tag == MERGE_TAG for key, _ in node.value):
+                raise Refused(f"the file uses a YAML merge key on line {node.start_mark.line + 1}")
             keys = [self.construct_object(key, deep=True) for key, _ in node.value]
             if len(keys) != len(set(keys)):
                 raise Refused(f"the file repeats a key on line {node.start_mark.line + 1}")
@@ -144,12 +142,15 @@ def load(text):
         document = yaml.load(text, Loader=UniqueKeyLoader)
     except (yaml.YAMLError, TypeError) as err:
         raise Refused(f"the file is not plain YAML: {' '.join(str(err).split())[:200]}") from None
+    if isinstance(document, dict) and "include" in document:
+        raise Refused("the file includes other Compose files")
     services = document.get("services") if isinstance(document, dict) else None
     if not isinstance(services, dict) or len(services) != 1 or not isinstance(next(iter(services)), str):
         raise Refused("the file must have a services mapping with exactly one service")
     (service,) = services.values()
-    if not isinstance(service, dict) or "build" in service or not isinstance(service.get("image"), str):
-        raise Refused("the service must have an image and no build")
+    if not isinstance(service, dict) or "build" in service or "extends" in service \
+            or not isinstance(service.get("image"), str):
+        raise Refused("the service must have an image and no build or extends")
     node = value_of(value_of(value_of(root, "services"), next(iter(services))), "image")
     if node.tag != STR_TAG or node.style not in (None, "'", '"'):
         raise Refused(f"the image on line {node.start_mark.line + 1} is not a plain or quoted string")

@@ -389,6 +389,10 @@ class PromoteTest(unittest.TestCase):
             "output folder open to the group": (lambda env: os.chmod(env.output, 0o750), "must be private to this user"),
             "configured builder is another file": (wrap_builder, "does not resolve to build_candidate.py"),
             "updater module fails to import": (break_adapter("import missing_dependency\n"), "cannot be imported"),
+            "updater imports a module from its folder": (
+                lambda env: [write(os.path.join(env.adapter, "sibling_helper.py"), ""),
+                             write(os.path.join(env.adapter, "truenas_weekly_apps.py"), "import sibling_helper\n" + FAKE_UPDATER)],
+                "No module named 'sibling_helper'"),
             "updater module lacks an entry point": (
                 break_adapter(FAKE_LANE.replace("def read_build_output(", "def other_parser(")), "lack read_build_output"),
         }
