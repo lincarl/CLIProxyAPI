@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 MAX_BODY = 8 * 1024 * 1024
 WINDOW = timedelta(hours=72)
-DEADLINE_TOLERANCE = timedelta(seconds=1)
+DEADLINE_TOLERANCE = timedelta(seconds=60)
 RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?P<fraction>\.[0-9]+)?"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -194,17 +194,17 @@ def check_once(*, origin, load, now, state_dir, send, time_zone="UTC"):
     zone = timezone.utc if time_zone == "UTC" else ZoneInfo(time_zone)
     with open_state(state_dir) as db:
         rows = credentials(load())
-        instant = now()
-        current = utc_stamp(instant)
-        cutoff = utc_stamp(instant + WINDOW)
         failed = False
         for key, (display, deadline) in rows.items():
-            if deadline is None or not current < deadline <= cutoff:
+            if deadline is None:
                 continue
             warned = db.execute("SELECT deadline FROM warning WHERE id = ?", (key,))
             if any(same_deadline(prior, deadline) for prior, in warned):
                 continue
-            message = (f"Claude subscription ({display}). Reauthorize before {local_time(deadline, zone)} "
+            instant = now()
+            if not utc_stamp(instant) < deadline <= utc_stamp(instant + WINDOW):
+                continue
+            message = (f"Claude sign-in ({display}). Reauthorize before {local_time(deadline, zone)} "
                        f"at {origin}/management.html")
             try:
                 send(message)
@@ -244,7 +244,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def main():
-    parser = Parser(description="Check reported Claude subscription login deadlines.", allow_abbrev=False)
+    parser = Parser(description="Check reported Claude sign-in deadlines.", allow_abbrev=False)
     parser.add_argument("--origin", required=True, help="HTTPS management origin")
     parser.add_argument("--key-env", required=True, help="environment variable containing the management key")
     parser.add_argument("--ca-file", help="trusted CA bundle (default: system trust)")
