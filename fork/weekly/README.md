@@ -90,6 +90,58 @@ have mode 0700 and be reached without symlinks. Tags must be
 `--upstream-commit` and `--patch-base-commit` must be the same commit. The
 official and fork repository URLs are fixed in the script.
 
+### Build on Boat
+
+The private controller launcher can select `boat_candidate.py` for the
+Sunday build. Pass the same six pins and private `--output` folder shown
+above, plus `--snapshot-id <approved UUID>`. Supply a trusted `PATH` with
+the Boat CLI and a private `HOME` where that CLI already has its key.
+Keep `cfg.builder` pointing at `build_candidate.py` for manual recovery.
+Select the Boat launcher through `cfg.boat_builder` when enabled.
+
+The adapter checks that the personal account's named snapshot
+`cliproxyapi-builder-base` resolves to the approved UUID before and after
+creating one private, default-size clone. The approved snapshot supplies
+`/home/user/cliproxyapi-builder/run-weekly-builder`, Docker and the isolated
+test network described above. Keep one copy of `build_candidate.py` in the
+launcher's directory or a subdirectory, with its four supporting files
+beside it. The controller checks all five SHA-256 values against its copies
+before starting the launcher. Each Boat command disables CLI updates
+and uses the production API in personal scope. The clone receives no account
+environment or hosted ports. Commands and downloads use the Boat API.
+
+The remote builder writes to `/home/user/cliproxyapi-build-check`. It keeps
+its public-source downloads and its normal container network checks. The
+adapter gives the builder 2,700 seconds and checks the detached process's
+exit against the pins, status and exit code in `result.json`. A stock hold
+returns 10. For a candidate, both first full Go test runs must pass on the
+isolated test network. The adapter verifies both log hashes and exit files,
+the patched binary hash, and the archive name, size and digest. It copies
+the archive as opaque bytes. The controller then applies its existing
+receipt, image and promotion checks.
+
+The local candidate output contains `result.json`, `receipt.json`, the
+archive, both lanes' `go-test.log` and `go-test.exit`, and
+`patched/checked/tested/CLIProxyAPI`. Each download uses a private partial
+file. Limits are 16 MiB per JSON file, 1 GiB per Go log, 512 MiB for the
+binary and 2 GiB for the archive. The adapter reserves 256 MiB of free disk
+space and allows at most five minutes per download within its 55-minute
+work budget. It reserves another 45 seconds for cleanup.
+
+On a builder hold or failure, the adapter preserves the builder's result
+and copies available Go and contract diagnostics from the lanes reached.
+On an adapter failure it exits 1 and records the reason at stage `boat`.
+Downloaded originals may remain as `boat-result.json` and
+`boat-receipt.json` for diagnosis. It publishes the final candidate result
+only after the required downloads, verification and clone deletion request
+succeed. It never retries creation or falls back to a controller build.
+
+Cleanup uses the validated ID from the creation event. If the event was
+lost, the adapter looks up the unique run label and checks the exact name
+and project label before requesting deletion by ID. An unconfirmed cleanup
+prints the run name and any known ID. The one-hour clone lifetime and
+disabled snapshots bound a run whose controller is killed.
+
 ## What it does
 
 It stops at the first failure.
@@ -339,6 +391,7 @@ for the two real failures and for crashes next to them.
 
 ```sh
 python3 -I -B fork/weekly/test_build_candidate.py
+python3 -I -B fork/weekly/test_boat_candidate.py
 python3 -I -B fork/weekly/test_promote_candidate.py
 python3 -I -B fork/weekly/test_sync_recovery_compose.py
 ```
@@ -349,3 +402,6 @@ command. The real Docker path is not covered by them. The promotion helper's
 tests run the builder the same way to get a real output folder, and use a
 small fake in place of the private updater. The recovery Compose tests use
 temporary files and a fake `docker`.
+The Boat tests execute the adapter with a fake CLI and private fixture
+directories. They exercise lifecycle, process status and artifact transfers
+without a Boat account.
