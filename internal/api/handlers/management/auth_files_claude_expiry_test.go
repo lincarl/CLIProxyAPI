@@ -323,6 +323,26 @@ func TestClaudeSignedUploadCannotRestoreObservation(t *testing.T) {
 	checkListedExpiry(t, newExpiryFileHandler(t, dir), "")
 }
 
+func TestClaudeReloginAfterLegacyTokenListsNewDeadline(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "claude.json")
+	if err := os.WriteFile(path, []byte(`{"type":"claude","refreshToken":"previous","note":"team"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newExpiryFileHandler(t, dir)
+	saveExpiryLogin(t, h, "new-grant", fixtureDeadline)
+	checkListedExpiry(t, h, fixtureDeadline)
+	restarted := newExpiryFileHandler(t, dir)
+	checkListedExpiry(t, restarted, fixtureDeadline)
+	saved, ok := restarted.authManager.GetByID("claude.json")
+	if !ok || saved.Metadata["refresh_token"] != "new-grant" || saved.Metadata["note"] != "team" {
+		t.Fatal("reopened credential lost the new login or operator note")
+	}
+	if _, exists := saved.Metadata["refreshToken"]; exists {
+		t.Error("fresh login inherited the previous grant's legacy refresh token")
+	}
+}
+
 func TestDiscardedClaudeRefreshKeepsNewLoginExpiry(t *testing.T) {
 	dir := t.TempDir()
 	h := newExpiryFileHandler(t, dir)
