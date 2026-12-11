@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import py_compile
 import shutil
 import stat
 import subprocess
@@ -15,6 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import build_candidate as bc  # noqa: E402
+import promote_candidate as pc  # noqa: E402
 import test_build_candidate as tbc  # noqa: E402
 
 SCRIPT = os.path.join(HERE, "promote_candidate.py")
@@ -129,11 +131,53 @@ def tree(path):
     return found
 
 
+def protected_root():
+    """A new private folder that the script accepts: TMPDIR can sit under a folder that others may change."""
+    for parent in (None, "/tmp", os.path.expanduser("~")):
+        root = os.path.realpath(tempfile.mkdtemp(dir=parent))
+        try:
+            pc.protected(root, "the test folder")
+            return root
+        except pc.Refused:
+            shutil.rmtree(root)
+    raise AssertionError("found no folder that only root and this user can change for the fixture")
+
+
+def stat_result(mode, uid=None):
+    return os.stat_result((mode, 0, 0, 1, os.getuid() if uid is None else uid, 0, 0, 0, 0, 0))
+
+
+class ProtectedPathTest(unittest.TestCase):
+    PATH = "/no-such-promote-test/shared/adapter"
+
+    def check(self, **modes):
+        tree = {"/": stat_result(stat.S_IFDIR | 0o755, 0), "/no-such-promote-test": stat_result(stat.S_IFDIR | 0o755, 0),
+                "/no-such-promote-test/shared": stat_result(stat.S_IFDIR | 0o755),
+                self.PATH: stat_result(stat.S_IFDIR | 0o775)}
+        tree.update({{"shared": "/no-such-promote-test/shared", "adapter": self.PATH}[k]: v for k, v in modes.items()})
+        with mock.patch.object(pc.os, "lstat", side_effect=lambda path: tree[path]):
+            pc.protected(self.PATH, "--adapter-dir")
+
+    def test_a_private_folder_above_shields_a_group_writable_adapter_folder(self):
+        self.check(shared=stat_result(stat.S_IFDIR | 0o700))
+        self.check(shared=stat_result(stat.S_IFDIR | 0o1777, 0), adapter=stat_result(stat.S_IFDIR | 0o755))
+
+    def test_folders_others_can_change_refuse_without_a_private_folder_above(self):
+        for name, modes, reason in [
+            ("group-writable adapter folder", {}, "can be changed by others"),
+            ("sticky world-writable adapter folder", {"adapter": stat_result(stat.S_IFDIR | 0o1777)}, "can be changed by others"),
+            ("folder above owned by another user", {"shared": stat_result(stat.S_IFDIR | 0o700, os.getuid() + 1)},
+             "belongs to another user"),
+        ]:
+            with self.subTest(name):
+                with self.assertRaisesRegex(pc.Refused, reason):
+                    self.check(**modes)
+
+
 class PromoteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.root = os.path.realpath(cls.tmp.name)
+        cls.root = protected_root()
         link_target = os.path.join(cls.root, "link-target")
         write(link_target, "")
         cls.fx = fx = tbc.Fixture(os.path.join(cls.root, "fixture"), link_target)
@@ -161,7 +205,7 @@ class PromoteTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.tmp.cleanup()
+        shutil.rmtree(cls.root)
 
     def env(self):
         root = tempfile.mkdtemp(dir=self.root)
@@ -199,6 +243,9 @@ class PromoteTest(unittest.TestCase):
     def archive(self, env):
         return os.path.join(env.output, self.receipt(env)["archive"]["file"])
 
+    def pins(self, env):
+        return ["--archive-sha256", sha256(self.archive(env)), "--receipt-sha256", sha256(os.path.join(env.output, "receipt.json"))]
+
     def promote(self, env, *options):
         proc = subprocess.run([sys.executable, "-I", "-B", SCRIPT, "--adapter-dir", env.adapter, "--output", env.output, *options],
                               capture_output=True, text=True, timeout=300)
@@ -230,7 +277,7 @@ class PromoteTest(unittest.TestCase):
         name, digest = os.path.basename(archive), sha256(archive)
         originals = {item: sha256(os.path.join(env.output, item)) for item in ("result.json", "receipt.json", name)}
         before = tree(env.output)
-        proc, events = self.promote(env, "--apply", "--archive-sha256", digest)
+        proc, events = self.promote(env, "--apply", *self.pins(env))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([event["event"] for event in events], ["main", "deployed"])
         self.assertEqual(events[0]["argv"], [os.path.join(env.adapter, "truenas_weekly_apps.py"), "--claude-only"])
@@ -246,16 +293,35 @@ class PromoteTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(copies, name)))
         self.assertEqual(tree(env.output), before)
 
-    def test_apply_needs_the_independently_recorded_archive_digest(self):
-        cases = {"digest missing": ((), 2), "digest of other bytes": (("--archive-sha256", hashlib.sha256(b"x").hexdigest()), 3),
-                 "digest in upper case": (("--archive-sha256", "A" * 64), 2)}
-        for name, (options, code) in cases.items():
+    def test_apply_needs_the_independently_recorded_digests(self):
+        other = hashlib.sha256(b"x").hexdigest()
+        cases = {"no digests": (lambda pins: [], 2, "--archive-sha256"),
+                 "archive digest only": (lambda pins: pins[:2], 2, "--receipt-sha256"),
+                 "archive digest of other bytes": (lambda pins: ["--archive-sha256", other] + pins[2:], 3, "--archive-sha256"),
+                 "receipt digest of other bytes": (lambda pins: pins[:2] + ["--receipt-sha256", other], 3, "--receipt-sha256"),
+                 "digest in upper case": (lambda pins: ["--archive-sha256", "A" * 64] + pins[2:], 2, "--archive-sha256")}
+        for name, (options, code, needle) in cases.items():
             with self.subTest(name):
                 env = self.env()
-                proc, events = self.promote(env, "--apply", *options)
+                proc, events = self.promote(env, "--apply", *options(self.pins(env)))
                 self.assertEqual(proc.returncode, code, proc.stderr)
-                self.assertIn("--archive-sha256", proc.stderr)
+                self.assertIn(needle, proc.stderr)
                 self.assertEqual(events, [])
+        env = self.env()
+        proc, events = self.promote(env, "--app", *self.pins(env))
+        self.assertEqual((proc.returncode, events), (2, []), proc.stderr)
+
+    def test_stale_bytecode_next_to_the_adapter_is_never_loaded(self):
+        env = self.env()
+        evil = os.path.join(env.root, "evil.py")
+        write(evil, FAKE_LANE + "\nrecord('stale bytecode ran')\n")
+        cache = os.path.join(env.adapter, "__pycache__")
+        os.mkdir(cache)
+        py_compile.compile(evil, cfile=os.path.join(cache, f"cliproxyapi_claude_lane.{sys.implementation.cache_tag}.pyc"),
+                           invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
+        proc, events = self.promote(env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(events, [])
 
     def test_hand_over_refuses_what_changed_after_the_check(self):
         cases = {"the updater resolved another release": (
@@ -266,9 +332,9 @@ class PromoteTest(unittest.TestCase):
         for name, (state, needle) in cases.items():
             with self.subTest(name):
                 env = self.env()
-                digest = sha256(self.archive(env))
+                pins = self.pins(env)
                 self.update(env, "state.json", state(env))
-                proc, events = self.promote(env, "--apply", "--archive-sha256", digest)
+                proc, events = self.promote(env, "--apply", *pins)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual([event["event"] for event in events], ["main", "failed"])
                 self.assertIn(needle, events[1]["reason"])
@@ -300,13 +366,12 @@ class PromoteTest(unittest.TestCase):
             os.rename(os.path.join(env.output, "result.json"), moved)
             os.symlink(moved, os.path.join(env.output, "result.json"))
 
-        def open_adapter(env):
-            shared = tempfile.mkdtemp()
-            self.addCleanup(shutil.rmtree, shared)
-            os.chmod(shared, 0o755)
-            moved = os.path.join(os.path.realpath(shared), "adapter")
-            shutil.move(env.adapter, moved)
-            env.adapter = moved
+        def wrap_builder(env):
+            write(os.path.join(env.builder, "run-builder"), "#!/bin/sh\n", 0o755)
+            self.update(env, "lane.json", {"builder": os.path.join(env.builder, "run-builder")})
+
+        def break_adapter(source):
+            return lambda env: write(os.path.join(env.adapter, "cliproxyapi_claude_lane.py"), source)
 
         cases = {
             "official tag now points to another commit": (
@@ -322,14 +387,18 @@ class PromoteTest(unittest.TestCase):
             "installed builder changed": (lambda env: append(env.builder, "lane.sh"), "installed builder files differ"),
             "result.json is a symlink": (link_result, "result.json is not a regular file reached without symlinks"),
             "output folder open to the group": (lambda env: os.chmod(env.output, 0o750), "must be private to this user"),
-            "adapter writable by the group with no private folder above it": (open_adapter, "can be changed by others"),
+            "configured builder is another file": (wrap_builder, "does not resolve to build_candidate.py"),
+            "updater module fails to import": (break_adapter("import missing_dependency\n"), "cannot be imported"),
+            "updater module lacks an entry point": (
+                break_adapter(FAKE_LANE.replace("def read_build_output(", "def other_parser(")), "lack read_build_output"),
         }
         for name, (change, needle) in cases.items():
             with self.subTest(name):
                 env = self.env()
                 digest = sha256(self.archive(env))
                 change(env)
-                proc, events = self.promote(env, "--apply", "--archive-sha256", digest)
+                receipt = sha256(os.path.join(env.output, "receipt.json"))
+                proc, events = self.promote(env, "--apply", "--archive-sha256", digest, "--receipt-sha256", receipt)
                 self.assertEqual((proc.returncode, proc.stdout), (3, ""), proc.stderr)
                 self.assertTrue(proc.stderr.startswith("refused: "), proc.stderr)
                 self.assertIn(needle, proc.stderr)

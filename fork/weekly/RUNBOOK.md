@@ -12,14 +12,17 @@ here. Placeholders in angle brackets stand for private values.
 
 1. Read the updater's Sunday result for the Claude app, or the message it
    sent. It is one of `current`, `updated`, `held` or `failed`.
-2. `current` or `updated` means nothing to do. A week in which the official
-   release, the commit its tag points to and the approved patch tip are all
-   unchanged ends as `current`. The run then syncs fork `main`, builds
-   nothing, sends no message and checks the running image ID and health.
-3. `held` gives a reason. `STOPPED` means the app was stopped and left alone.
+2. `current` means nothing to do. A week in which the official release, the
+   commit its tag points to and the approved patch tip are all unchanged ends
+   as `current`. The run then syncs fork `main`, builds nothing, sends no
+   message and checks the running image ID and health.
+3. `updated`, from a Sunday run or a manual one, leaves the recovery Compose
+   file naming the old image. Sync it, as described in "After a promotion,
+   sync the recovery Compose file".
+4. `held` gives a reason. `STOPPED` means the app was stopped and left alone.
    A release that passes the contract without the patch also gives `held`.
    See "When stock passes".
-4. `failed` gives the error. When a build ran, open the newest run folder in
+5. `failed` gives the error. When a build ran, open the newest run folder in
    the updater's staging folder and read `output/result.json` (`status`,
    `stage`, `reason`), then follow "Troubleshooting".
 
@@ -43,8 +46,7 @@ gate that stops it.
 
 ## Schedule
 
-- Sunday 05:30 Europe/Stockholm, a separate run updates only the Claude app
-  (`--claude-only`). It syncs fork `main`, reads the official latest release,
+- On Sunday, a separate run updates only the Claude app (`--claude-only`). It syncs fork `main`, reads the official latest release,
   builds a candidate when the release, its commit or the approved patch tip
   changed, promotes it and reports.
 - The Saturday maintenance run never changes the Claude app. It reports it as
@@ -88,14 +90,25 @@ python3 -I fork/weekly/build_candidate.py \
   --patch-ref refs/heads/patches/soonest-reset \
   --patch-tip 5dccd4b19d7bcf46c6c6c1516a2c1ae1d6853fb0 \
   --output <new empty output folder>
-sha256sum <new empty output folder>/cliproxyapi-*.tar.gz
 ```
 
 For a real run, take the patch tip from the approved config, not from the
 branch. Run the builder from a checkout of `ops/weekly-builder` whose five
-builder files equal the installed ones, or run the installed builder. Keep the
-`sha256sum` line somewhere outside the output folder. The promotion helper
-asks for it.
+builder files equal the installed ones, or run the installed builder. Write
+every scratch and output path as an absolute, normalized path (no `..`, no
+trailing `/`, no symlinks) inside a folder that only root and the operator
+account can change.
+
+Anchor the build right after it succeeds. Record the SHA-256 of the archive
+and of `receipt.json` somewhere outside the output folder, such as your
+private notes:
+
+```sh
+sha256sum <new empty output folder>/cliproxyapi-*.tar.gz <new empty output folder>/receipt.json
+```
+
+The promotion helper asks for both values, so a later change to the output
+folder cannot pass as the trusted build.
 
 ### Tests
 
@@ -125,14 +138,21 @@ output to `builder.log` next to `output/`.
 
 Tell the lanes apart before acting.
 
-- `stock-failed` is about the official release alone. Nothing was replayed,
-  so the patch is not the cause. Look at the stock go test log or contract.
+- `stock-failed` from gofmt, the build or go test is about the official
+  release alone. Nothing was replayed, so the patch is not the cause.
+  `stock-failed` from the contract is different. The stock lane runs the
+  contract read from the patch tip, so a contract result that cannot show
+  missing support can come from the contract on the patch branch.
 - `patched-failed` with a failing contract check is about the patch. Compare
   the failed check IDs with the stock report.
 - `patched-failed` with failing go tests can be either. Check whether the same
   tests fail in the stock lane of the same run, and on the official release.
 - `replay-conflict` names the commit and paths. Rebase the patch branch onto
-  the new tag, review it and approve the new tip.
+  the new tag, review it, and approve the new base tag, base commit and tip
+  together.
+- The updater refuses when the deployed official tag now points to another
+  commit. A retargeted tag is never rebuilt automatically. Find out upstream
+  what happened before approving anything.
 - `refused` names the input that did not match. A changed upstream
   `Dockerfile` needs a review of `runtime.Dockerfile`, as README.md says.
 - `error` names the stage. A test network problem is fixed on the network,
@@ -180,7 +200,10 @@ build in place of a new one.
   --output <successful builder output folder>
 ```
 
-Without `--apply` it only reads. It refuses unless all of these hold:
+Run it with `-I`, which it requires, so that no environment variable or user
+folder changes what it imports. It loads every module from source through an
+empty private cache folder, so a stale `.pyc` next to the updater is never
+used. Without `--apply` it only reads. It refuses unless all of these hold:
 
 - the output folder is reached without symlinks, belongs to the operator
   account and is closed to group and others, and every file it reads is a
@@ -193,7 +216,8 @@ Without `--apply` it only reads. It refuses unless all of these hold:
   release, resolved again now, and the approved patch ref, base and tip. It
   checks the result and receipt pins and the archive's size, digest and image
   identity, and the fork branch must still point to the approved tip;
-- the receipt's five builder file hashes equal the installed builder files;
+- the configured builder resolves to a file named `build_candidate.py`, and
+  the receipt's five builder file hashes equal the files in its folder;
 - both lanes' first full `go test` run exited 0, and both logs have the
   recorded hash;
 - the tested binary on disk, its sealed hashes and the packaged binary in the
@@ -207,14 +231,18 @@ A build whose go tests passed only on the builder's known-flake repeat is
 refused, because the repeat rule cannot be checked again without the Git
 history. Build again into a new output folder instead.
 
-To promote, pass the archive SHA-256 you recorded after the build:
+To promote, pass the two SHA-256 values you recorded after the build. The
+helper checks `receipt.json` against its value before it uses it.
 
 ```sh
 <updater python> -I -B fork/weekly/promote_candidate.py \
   --adapter-dir <installed updater scripts folder> \
   --output <successful builder output folder> \
-  --archive-sha256 <recorded archive SHA-256> --apply
+  --archive-sha256 <recorded archive SHA-256> \
+  --receipt-sha256 <recorded receipt SHA-256> --apply
 ```
+
+Options must be written in full. `--app` is an error, not `--apply`.
 
 It repeats every check, then runs the updater's own `main()` with
 `--claude-only` in the same process. The updater takes the shared maintenance
@@ -241,7 +269,8 @@ would refuse if the wrapper held it.
 The host keeps a standalone recovery Compose file for the app, which can start
 it without the TrueNAS middleware. After a promotion it still names the old
 image. `sync_recovery_compose.py` changes only that one image value. It runs
-on the host as root:
+on the host as root with the host's Python 3 and needs PyYAML there. Without
+PyYAML it refuses and changes nothing:
 
 ```sh
 python3 -I -B <reviewed copy of sync_recovery_compose.py> \
@@ -250,16 +279,21 @@ python3 -I -B <reviewed copy of sync_recovery_compose.py> \
 ```
 
 Without `--apply` it only reads. It requires that the container runs and
-that its image ID is exactly `--new`, that the file is a regular file reached
-without symlinks and not hard linked, and that exactly one image line holds
-`--old`. Any other difference is refused as drift. `--apply` also needs
-`--backup <new file path>`, which must not exist yet. Pass it to the check as
-well, so the check tests it too. Put the backup on the same dataset as the
-Compose file, because copying the ACL to a dataset with another ACL type
-fails. The helper writes the original there first, with the same owner, mode
-and extended attributes. It then writes the new file next to the original with
-the same owner, mode and extended attributes, checks that the original has not
-changed meanwhile, and renames the new file over it. The file then has a new
+that its image ID is exactly `--new`, and that the file is a regular file
+reached without symlinks and not hard linked. It reads the file with PyYAML's
+safe loader and refuses repeated keys, anchors and aliases. The file must have
+exactly one service, with no `build` and with an `image` written as a plain or
+quoted string equal to `--old`. Text that only looks like an image line, such
+as one inside an environment value or a block scalar, is never changed. After
+the edit it reads the result again and requires that only the service image
+changed. `--apply` also needs `--backup <new file path>`, which must not exist
+yet and must be on the same filesystem as the Compose file. Copying the ACL to
+a dataset with another ACL type would fail. Pass `--backup` to the check as
+well, so the check tests it too. The helper writes the backup first. It sets
+the original's owner, extended attributes and mode on the new file before
+writing any content, and removes a backup that it could not complete. It then
+writes the new file next to the original the same way, checks that the
+original has not changed meanwhile, and renames the new file over it. The file then has a new
 inode, so do not bind-mount the single file anywhere. It never starts or
 stops containers, calls the middleware, or touches any other file, ACL or
 auth data.
@@ -268,19 +302,21 @@ auth data.
 | --- | --- |
 | 0 | `would-update` (check), `updated`, or `already-synced`, which writes nothing |
 | 2 | Invalid arguments |
-| 3 | Refused. The Compose file is unchanged, and a backup that was already written stays |
-| 4 | The file was replaced but its final check failed. The backup holds the original |
+| 3 | Refused. The Compose file is unchanged. A complete backup stays, an incomplete one is removed |
+| 4 | The file was replaced, but writing, reading it back or a later step failed. The backup holds the original |
 
 Run the apply step while holding the shared maintenance lock that the
 updater runs take, so that no Saturday or Sunday run overlaps it. Take it on
 the controller around the command that runs the helper on the host:
 
 ```sh
-flock --nonblock <shared maintenance lock> <approved transport command that runs the helper on the host>
+flock --nonblock --conflict-exit-code 75 <shared maintenance lock> \
+  <approved transport command that runs the helper on the host>
 ```
 
-`flock` exits 1 when a run holds the lock. Try again after that run, and
-never remove the lock file.
+With `--conflict-exit-code 75`, exit 75 means another run holds the lock and
+nothing ran. It cannot be confused with the helper's own exit codes. Try again
+after that run, and never remove the lock file.
 
 The file sits on a dataset with NFSv4 ACLs, which live in an extended
 attribute. Editors, `sed -i` and `cp` can replace or drop that ACL and the
@@ -381,17 +417,19 @@ into issues or pull requests.
 
 ## What needs attention
 
-Nothing for `current` or `updated`. Otherwise:
+Nothing for `current`. Otherwise:
 
 - [ ] `failed` with a builder status. Follow "Troubleshooting".
 - [ ] `failed` before or after the build, such as a held lock, the middleware,
       health or the host import. Read the updater's result. A rollback that
       succeeded needs only the cause. An unknown middleware outcome needs a
       reconcile.
+- [ ] `updated`, from any run. Sync the recovery Compose file.
 - [ ] `replay-conflict`. Rebase and review the patch, then approve the new
-      tip.
+      base tag, base commit and tip.
+- [ ] The deployed tag was retargeted. Investigate upstream. Nothing rebuilds
+      it automatically.
 - [ ] The patch branch moved. Review and approve the new tip, or move it back.
 - [ ] An upstream `Dockerfile` change. Review `runtime.Dockerfile`.
 - [ ] `held` because stock passes. Decide on retiring the fork.
-- [ ] A manual promotion. Sync the recovery Compose file afterwards.
 - [ ] A change to `fork/weekly/`. Review it once, then install it.
