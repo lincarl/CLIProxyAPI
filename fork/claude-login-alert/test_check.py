@@ -125,6 +125,37 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertIn("2026-03-28 15:00 UTC", self.sent[1])
 
+    def test_deadline_drift_is_compared_to_the_delivered_deadline(self):
+        first = "2026-03-28T12:00:04Z"
+        for expiry in (first, "2026-03-28T12:00:11Z", "2026-03-28T11:59:04Z", "2026-03-28T12:01:04Z"):
+            self.run_body(body(entry(refresh_token_expires_at=expiry)))
+        self.assertEqual(len(self.sent), 1)
+        for _ in range(2):
+            self.run_body(body(entry(refresh_token_expires_at="2026-03-28T12:01:05Z")))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("12:01 UTC", self.sent[1])
+
+    def test_slow_first_send_changes_which_later_accounts_are_in_the_window(self):
+        clock = NOW
+        entering = "abcdef0123456789"
+        payload = body(
+            entry(id="first", refresh_token_expires_at=BOUNDARY),
+            entry(id="expired", refresh_token_expires_at="2026-03-26T12:00:19Z"),
+            entry(id="exactly-now", refresh_token_expires_at="2026-03-26T12:00:20Z"),
+            entry(id="entering", auth_index=entering, refresh_token_expires_at="2026-03-29T12:00:20Z"),
+            entry(id="still-outside", refresh_token_expires_at="2026-03-29T12:00:20.000000001Z"),
+        )
+
+        def send(message):
+            nonlocal clock
+            self.sent.append(message)
+            clock = NOW.replace(second=20)
+
+        check_once(origin=ORIGIN, load=lambda: payload, now=lambda: clock, state_dir=self.state, send=send)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn(INDEX, self.sent[0])
+        self.assertIn(entering, self.sent[1])
+
     def test_only_future_deadlines_warn_even_on_the_first_scan(self):
         rows = [entry(id="expired", refresh_token_expires_at="2026-03-26T11:59:59Z"),
                 entry(id="now", refresh_token_expires_at="2026-03-26T12:00:00Z"),
