@@ -335,6 +335,10 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	}
 	dst = filepath.Clean(dst)
 
+	data, err := stripUploadedClaudeExpiryProof(data)
+	if err != nil {
+		return err
+	}
 	auths, metadata, errBuild := h.buildAuthsFromFileDataV8(dst, data)
 	if errBuild != nil {
 		return errBuild
@@ -344,13 +348,6 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 
-	for _, auth := range auths {
-		if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
-			if err := claude.ForgetRefreshExpiry(authDir, auth.ID); err != nil && metadataStringValue(auth.Metadata, claude.RefreshExpiryField) != "" {
-				return fmt.Errorf("cannot invalidate the previous Claude refresh deadline: %w", err)
-			}
-		}
-	}
 	if errWrite := h.writeAuthFileBytesV8(dst, data, needCodexLock); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
@@ -368,6 +365,29 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 		}
 	}
 	return nil
+}
+
+func stripUploadedClaudeExpiryProof(data []byte) ([]byte, error) {
+	// Use the watcher's decoder for duplicate or escaped keys. The synthesized
+	// snapshot and the file write must both use the same sanitized bytes.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields[claude.RefreshExpiryProofField] == nil {
+		return data, nil
+	}
+	var provider string
+	if err := json.Unmarshal(fields["type"], &provider); err != nil || !strings.EqualFold(strings.TrimSpace(provider), "claude") {
+		return data, nil
+	}
+	doc := ojson.NewDoc(data)
+	if err := doc.Delete(claude.RefreshExpiryProofField); err != nil {
+		return nil, fmt.Errorf("%w: invalid Claude expiry proof field", errInvalidAuthFile)
+	}
+	sanitized := doc.Bytes()
+	var remaining map[string]json.RawMessage
+	if err := json.Unmarshal(sanitized, &remaining); err != nil || remaining[claude.RefreshExpiryProofField] != nil {
+		return nil, fmt.Errorf("%w: ambiguous Claude expiry proof field", errInvalidAuthFile)
+	}
+	return sanitized, nil
 }
 
 func (h *Handler) writeAuthFileBytesV8(dst string, data []byte, lockCodex bool) error {

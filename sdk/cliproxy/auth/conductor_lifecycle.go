@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -382,6 +383,17 @@ func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 // standard persistence and publication path. It returns (nil, false, nil) if
 // the auth is not present when the gate is acquired.
 func (m *Manager) Modify(ctx context.Context, id string, expectedEpoch uint64, edit func(*Auth) error) (*Auth, bool, error) {
+	if edit == nil {
+		return nil, false, nil
+	}
+	return m.ModifyWithPersistence(ctx, id, expectedEpoch, func(current *Auth) (bool, error) {
+		return false, edit(current)
+	})
+}
+
+// ModifyWithPersistence lets the edit require a successful store save before
+// publication. The edit chooses under the mutation gate, using the current auth.
+func (m *Manager) ModifyWithPersistence(ctx context.Context, id string, expectedEpoch uint64, edit func(*Auth) (requireSave bool, err error)) (*Auth, bool, error) {
 	id = strings.TrimSpace(id)
 	if m == nil || id == "" || edit == nil {
 		return nil, false, nil
@@ -410,13 +422,21 @@ func (m *Manager) Modify(ctx context.Context, id string, expectedEpoch uint64, e
 	if expectedEpoch != 0 && expectedEpoch < currentEpoch {
 		return nil, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", id, expectedEpoch, currentEpoch)
 	}
-	if errEdit := edit(current); errEdit != nil {
+	requireSave, errEdit := edit(current)
+	if errEdit != nil {
 		return nil, false, errEdit
 	}
 	if expectedEpoch != 0 {
 		current.RegistrationEpoch = expectedEpoch
 	}
-	committedAuth, didCommit, persistCooldown, errUpdate := m.updateInternalLocked(ctx, nil, current, updateModeReplace)
+	saveCtx := ctx
+	if requireSave {
+		if saveCtx == nil {
+			saveCtx = context.Background()
+		}
+		saveCtx = context.WithValue(saveCtx, requireFileSaveKey{}, true)
+	}
+	committedAuth, didCommit, persistCooldown, errUpdate := m.updateInternalLocked(saveCtx, nil, current, updateModeReplace)
 	releaseMutation()
 	if errUpdate == nil && didCommit && committedAuth != nil {
 		m.finishAuthUpdate(ctx, committedAuth, persistCooldown)
@@ -850,6 +870,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		if persistMetaMint {
 			m.mu.Unlock()
 			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
+		}
+		if requiresFileSave(ctx) {
+			m.mu.Unlock()
+			return nil, false, baseSuperseded, false, errPersist
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
@@ -1361,30 +1385,41 @@ type authPersistLock struct {
 	lastGeneration uint64
 }
 
+type requireFileSaveKey struct{}
+
+func requiresFileSave(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(requireFileSaveKey{}) == true
+}
+
 func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 	m.mu.RLock()
 	store := m.store
 	m.mu.RUnlock()
+	requireSave := requiresFileSave(ctx)
+	var skipped error
+	if requireSave {
+		skipped = errors.New("credential file save was skipped")
+	}
 	if store == nil || auth == nil {
-		return nil
+		return skipped
 	}
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return fmt.Errorf("persist auth: %w", errWeight)
 	}
 	if IsConfigAPIKeyAuth(auth) {
-		return nil
+		return skipped
 	}
 	if auth.Attributes != nil {
 		if v := strings.ToLower(strings.TrimSpace(auth.Attributes["runtime_only"])); v == "true" {
-			return nil
+			return skipped
 		}
 	}
 	if IsPluginVirtualAuth(auth) {
-		return nil
+		return skipped
 	}
 	// Skip persistence when metadata is absent (e.g., runtime-only auths).
 	if auth.Metadata == nil {
-		return nil
+		return skipped
 	}
 
 	lockVal, _ := m.persistLocks.LoadOrStore(auth.ID, &authPersistLock{})
@@ -1393,30 +1428,31 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		pLock.mu.Lock()
 		defer pLock.mu.Unlock()
 		if auth.RegistrationEpoch < pLock.lastEpoch || (auth.RegistrationEpoch == pLock.lastEpoch && auth.Generation < pLock.lastGeneration) {
-			return nil
+			return skipped
 		}
-		pLock.lastEpoch = auth.RegistrationEpoch
-		pLock.lastGeneration = auth.Generation
-		if shouldSkipPersist(ctx) {
-			return nil
+		if !requireSave {
+			pLock.lastEpoch = auth.RegistrationEpoch
+			pLock.lastGeneration = auth.Generation
 		}
-		releaseFg, errWait := m.beginForegroundStoreSave(ctx)
-		if errWait != nil {
-			return errWait
-		}
-		defer releaseFg()
-		_, err := store.Save(ctx, auth)
-		return err
 	}
-
 	if shouldSkipPersist(ctx) {
-		return nil
+		return skipped
 	}
 	releaseFg, errWait := m.beginForegroundStoreSave(ctx)
 	if errWait != nil {
 		return errWait
 	}
 	defer releaseFg()
-	_, err := store.Save(ctx, auth)
-	return err
+	path, err := store.Save(ctx, auth)
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return skipped
+	}
+	if pLock != nil && requireSave {
+		pLock.lastEpoch = auth.RegistrationEpoch
+		pLock.lastGeneration = auth.Generation
+	}
+	return nil
 }
