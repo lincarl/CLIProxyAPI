@@ -131,7 +131,7 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
 
 func isBuiltInSelector(selector Selector) bool {
 	switch selector.(type) {
-	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector:
+	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector, *EarliestResetSelector:
 		return true
 	default:
 		return false
@@ -1198,6 +1198,10 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 // or scheduler additionally receives lower priority tiers.
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
+	if usesEarliestReset(selector) {
+		ctx = m.withRoutingQuotaResolver(ctx)
+		auths = routingQuotaAvailabilityAuths(ctx, auths, now, routeModel, clientHeaders...)
+	}
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
 		// scheduler predicate does, including when only a lower tier has weight.
@@ -1242,7 +1246,7 @@ func selectionArgForSelector(selector Selector, routeModel string) string {
 	return routeModel
 }
 
-func selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
+func (m *Manager) selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
 	ctx = withWeightedSelectorStateModel(ctx, selector, routeModel)
 	if !isBuiltInSelector(selector) {
 		if _, sessionAffinity := selector.(*SessionAffinitySelector); !sessionAffinity {
@@ -1251,6 +1255,10 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if usesEarliestReset(selector) {
+		ctx = m.withRoutingQuotaResolver(ctx)
+		ctx = context.WithValue(ctx, routingQuotaModelKey{}, routeModel)
 	}
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
@@ -1270,6 +1278,9 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		if usesEarliestReset(selector) && routingQuotaExhaustedForRequest(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, routeModel)) {
+			continue
+		}
 		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
 			if authIDs == nil {
 				authIDs = make(map[string]struct{}, len(affinityCandidates))
@@ -1528,6 +1539,7 @@ func builtinSchedulerStrategy(delegate string) (schedulerStrategy, bool) {
 }
 
 func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedulerStrategy, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, bool, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	if m == nil || m.scheduler == nil {
 		return nil, false, nil
 	}
@@ -1941,6 +1953,7 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
 }
 
 func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context, providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, clientHeaders ...http.Header) (time.Duration, bool) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, clientHeaders...))
 	if m == nil || len(providers) == 0 {
 		return 0, false
 	}
@@ -1955,6 +1968,10 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 			continue
 		}
 		providerSet[key] = struct{}{}
+	}
+	snapshotRouting := usesEarliestReset(m.Selector())
+	if snapshotRouting {
+		ctx = m.withRoutingQuotaResolver(ctx)
 	}
 	registryRef := registry.GetGlobalRegistry()
 	m.mu.RLock()
@@ -1994,6 +2011,15 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		retryEligible, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...)
 		if !retryEligible {
 			continue
+		}
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, auth, now, m.routingQuotaModelForAuth(auth, model)) {
+			quotaNext := routingQuotaRetryAt(ctx, auth, now, m.routingQuotaModelForAuth(auth, model), checkModel)
+			if quotaNext.IsZero() {
+				continue
+			}
+			if quotaNext.After(next) {
+				next = quotaNext
+			}
 		}
 
 		wasAttempted := false
@@ -2709,6 +2735,7 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
 }
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
@@ -2870,7 +2897,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
@@ -3133,6 +3160,7 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 }
 
 func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3265,6 +3293,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 }
 
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		return m.pickNextViaHome(ctx, model, opts, tried)
@@ -3441,7 +3470,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
@@ -3556,6 +3585,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 }
 
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3744,10 +3774,16 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	excluded map[string]struct{},
 	ignorePinned bool,
 ) poolAvailabilitySnapshot {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m == nil {
 		return poolAvailabilitySnapshot{}
 	}
-	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	selector := m.Selector()
+	snapshotRouting := usesEarliestReset(selector)
+	if snapshotRouting {
+		ctx = m.withRoutingQuotaResolver(ctx)
+	}
+	excludeZeroWeight := selectorExcludesZeroWeight(selector)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -3808,6 +3844,19 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, model)) {
+			quotaNext := routingQuotaRetryAt(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, model), checkModel)
+			if !blocked {
+				blocked = true
+				reason = blockReasonCooldown
+				next = quotaNext
+			} else if !next.IsZero() && !quotaNext.IsZero() {
+				reason = blockReasonCooldown
+				if quotaNext.After(next) {
+					next = quotaNext
+				}
+			}
+		}
 		if !blocked {
 			snap.hasUnblocked = true
 			if !hasExcluded {
