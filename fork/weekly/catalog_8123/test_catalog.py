@@ -29,6 +29,13 @@ CORRECTION = dict(path=CATALOG, model="gpt-5.5", removed_input_modality="audio",
                   after_sha256="57047b58522a8df383653dd003718a040dd6fba9361e5ddf3dac97d018e3cc12")
 
 
+def change_bytes(path):
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(0o600)
+    path.write_bytes(b"changed")
+    path.chmod(mode)
+
+
 def fake_boat(args):
     if args[2:4] != ["files", "put"]:
         return boat_test.fake_boat(args)
@@ -39,11 +46,16 @@ def fake_boat(args):
     if case == "upload-failed":
         return 1
     _, _, _, _, box, source, dest = args
-    assert box == boat_test.BOX and dest == "/home/user/cliproxyapi-builder/build_candidate.py"
+    assert box == boat_test.BOX
     tools = home / "sandbox/cliproxyapi-builder"
-    shutil.copyfile(source, tools / "build_candidate.py")
+    uploaded = home / "sandbox" / Path(dest).relative_to("/home/user")
+    shutil.copyfile(source, uploaded)
+    if case == "bad-upload":
+        uploaded.write_bytes(b"changed")
+    if case == "linked-upload":
+        (home / "alias").hardlink_to(uploaded)
     if case.startswith("changed-"):
-        (tools / case.removeprefix("changed-")).write_bytes(b"changed")
+        change_bytes(tools / case.removeprefix("changed-"))
     boat_test.emit({"bytes": Path(source).stat().st_size})
     return 0
 
@@ -155,6 +167,19 @@ class AdapterTest(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         with mock.patch.object(boat_test, "HERE", HERE.parent):
             case.setUp()
+        remote = case.home / "sandbox/cliproxyapi-builder"
+        remote.chmod(0o700)
+        for name in boat_test.FILES:
+            (remote / name).chmod(0o600)
+        launcher = remote / "run-weekly-builder"
+        launcher.write_text(launcher.read_text().replace("home = Path", """import subprocess
+subprocess.run(["/usr/bin/sha256sum", "--check", "SHA256SUMS"], cwd=Path(__file__).parent, check=True)
+home = Path"""))
+        launcher.chmod(0o500)
+        case.launcher_sha256 = boat_test.digest(launcher)
+        manifest = remote / "SHA256SUMS"
+        manifest.write_bytes(subprocess.check_output(["sha256sum", *boat_test.FILES, launcher.name], cwd=remote))
+        manifest.chmod(0o644)
         cli = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--fake-boat"]
         (case.home / "boat").write_text("#!/bin/sh\nexec " + shlex.join(cli) + ' "$@"\n')
         self.enterContext(mock.patch.object(boat_test, "HERE", tools))
@@ -163,24 +188,60 @@ class AdapterTest(unittest.TestCase):
             lane["source_correction"] = CORRECTION.copy()
         return case
 
-    def test_checks_then_uploads_only_the_builder_then_rechecks_before_launch(self):
+    def test_launcher_accepts_only_the_new_builder_pin_with_all_other_entries_unchanged(self):
         case = self.example()
+        remote = case.home / "sandbox/cliproxyapi-builder"
+        manifest = remote / "SHA256SUMS"
+        expected = b"dd7e38897789d0f152bc93b575c402c361571f7dcc2aa43b0522071ae8c55784" + manifest.read_bytes()[64:]
         proc = case.invoke()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        actions = [c[2:] for c in case.calls if c[2] == "exec" or "put" in c]
-        self.assertEqual([cmd[0] for cmd in actions], ["exec", "files", "exec", "exec", "exec"])
-        self.assertEqual(actions[1], ["files", "put", boat_test.BOX, str(tools / "build_candidate.py"),
-                                      adapter.TOOLS + "/build_candidate.py"])
-        self.assertIn("--detach", actions[3])
+        self.assertEqual(manifest.read_bytes(), expected)
+        self.assertEqual([c[5] for c in case.calls if "put" in c], [str(tools / "build_candidate.py")])
+        self.assertTrue(any("sha256sum --check SHA256SUMS" in c[-1] for c in case.calls if "--detach" not in c))
         for name in ("receipt.json", "result.json", ARCHIVE):
             self.assertEqual((case.output / name).read_bytes(), (case.fixture / name).read_bytes())
         self.assertTrue((case.home / "deleted").exists())
+
+    def test_manifest_must_match_exactly_before_upload(self):
+        for change in ("missing", "extra", "format", "wrong-pin", "order"):
+            with self.subTest(change=change):
+                case = self.example()
+                path = case.home / "sandbox/cliproxyapi-builder/SHA256SUMS"
+                lines = path.read_bytes().splitlines(keepends=True)
+                if change == "missing":
+                    path.unlink()
+                elif change == "extra":
+                    path.write_bytes(b"".join(lines + lines[:1]))
+                elif change == "format":
+                    path.write_bytes(b"".join(lines).replace(b"  ", b" *", 1))
+                elif change == "wrong-pin":
+                    path.write_bytes(b"0" * 64 + b"".join(lines)[64:])
+                else:
+                    path.write_bytes(b"".join(reversed(lines)))
+                case.refused("normal")
+                self.assertFalse(any("put" in c or "--detach" in c for c in case.calls))
+
+    def test_links_and_wrong_modes_stop_before_upload(self):
+        for name in ("SHA256SUMS", "run-weekly-builder", "lane.sh"):
+            for kind in ("symlink", "hardlink", "mode"):
+                with self.subTest(name=name, kind=kind):
+                    case = self.example()
+                    path = case.home / "sandbox/cliproxyapi-builder" / name
+                    alias = case.home / "alias"
+                    if kind == "symlink":
+                        path.symlink_to(path.rename(alias))
+                    elif kind == "hardlink":
+                        alias.hardlink_to(path)
+                    else:
+                        path.chmod(0o666)
+                    case.refused("normal")
+                    self.assertFalse(any("put" in c or "--detach" in c for c in case.calls))
 
     def test_wrong_snapshot_bytes_stop_before_upload(self):
         for name in (*boat_test.FILES, "run-weekly-builder"):
             with self.subTest(name=name):
                 case = self.example()
-                (case.home / "sandbox/cliproxyapi-builder" / name).write_bytes(b"changed")
+                change_bytes(case.home / "sandbox/cliproxyapi-builder" / name)
                 case.refused("normal", reason="launcher SHA-256" if name == "run-weekly-builder" else "remote builder")
                 self.assertFalse(any("put" in c or "--detach" in c for c in case.calls))
 
@@ -204,7 +265,8 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(case.calls, [])
 
     def test_upload_error_or_drift_after_upload_deletes_clone_without_launch(self):
-        for mode in ("upload-failed", "changed-build_candidate.py", "changed-lane.sh", "changed-run-weekly-builder"):
+        for mode in ("upload-failed", "bad-upload", "linked-upload", "changed-SHA256SUMS",
+                     "changed-build_candidate.py", "changed-lane.sh", "changed-run-weekly-builder"):
             with self.subTest(mode=mode):
                 case = self.example()
                 case.refused(mode)

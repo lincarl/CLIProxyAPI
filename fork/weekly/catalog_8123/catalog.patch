@@ -87,7 +87,7 @@
 +import hashlib
  import json
  import os
-@@ -22,4 +23,15 @@
+@@ -22,4 +23,30 @@
 
  HERE = Path(__file__).resolve().parent
 +SNAPSHOT_FILES = {
@@ -99,11 +99,26 @@
 +}
 +REVIEWED_BUILDER = "dd7e38897789d0f152bc93b575c402c361571f7dcc2aa43b0522071ae8c55784"
 +SOURCE = HERE / "build_candidate.py"
-+if SOURCE.is_symlink() or not SOURCE.is_file() or hashlib.sha256(SOURCE.read_bytes()).hexdigest() != REVIEWED_BUILDER:
++
++
++def single_file(path):
++    info = path.lstat()
++    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
++
++
++def manifest(hashes, launcher_sha256):
++    return "".join(f"{hashes[name]}  {name}\n" for name in SNAPSHOT_FILES) + f"{launcher_sha256}  run-weekly-builder\n"
++
++
++def check_manifest(expected):
++    return f"printf %s {shlex.quote(expected)} | /usr/bin/cmp - SHA256SUMS && /usr/bin/sha256sum --check SHA256SUMS >/dev/null"
++
++
++if not single_file(SOURCE) or hashlib.sha256(SOURCE.read_bytes()).hexdigest() != REVIEWED_BUILDER:
 +    sys.exit("expected the reviewed v8.1.23 builder beside the adapter")
  sys.path.insert(0, str(HERE))
  import build_candidate as builder
-@@ -68,5 +80,6 @@
+@@ -68,5 +95,6 @@
      parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
      for key, validator in PIN_TYPES.items():
 -        parser.add_argument("--" + key.replace("_", "-"), required=True, type=validator)
@@ -111,33 +126,68 @@
 +        parser.add_argument("--" + key.replace("_", "-"), required=True, type=validator, choices=choices)
      parser.add_argument("--output", required=True, type=builder.private_empty_dir)
      parser.add_argument("--snapshot-id", required=True, type=uuid.UUID)
-@@ -196,6 +209,11 @@
+@@ -196,12 +224,52 @@
                      raise Failure("Boat cleanup unconfirmed") from None
 
 -    def build(self, pins, hashes, launcher_sha256):
 -        command = shlex.join(["cd", TOOLS]) + " && " + shlex.join(["/usr/bin/sha256sum", "--", *hashes, "run-weekly-builder"])
-+    def verify_tools(self, hashes, launcher_sha256):
-+        names = [*hashes, "run-weekly-builder"]
-+        command = " && ".join([
-+            f"test ! -L {TOOLS}", shlex.join(["cd", TOOLS]),
-+            *(f"test -f {name} && test ! -L {name}" for name in names),
-+            shlex.join(["/usr/bin/sha256sum", "--", *names]),
+-        check = self.call("exec", self.box, "--timeout", "30", "--", command)
+-        expected = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+-        require(type(check.get("exitCode")) is int and check["exitCode"] == 0 and check["stdout"].startswith(expected),
+-                "remote builder files differ from the trusted copies")
+-        require(check["stdout"] == expected + f"{launcher_sha256}  run-weekly-builder\n",
+-                "remote launcher SHA-256 differs from the controller pin")
++    def tools_command(self, command):
++        result = self.call("exec", self.box, "--timeout", "30", "--", command)
++        require(type(result.get("exitCode")) is int and result["exitCode"] == 0,
++                "remote tool verification failed")
++        return result["stdout"]
++
++    def stage_tools(self, hashes, launcher_sha256):
++        require(hashes == {**SNAPSHOT_FILES, SOURCE.name: REVIEWED_BUILDER},
++                "local builder files differ from the approved v8.1.23 copies")
++        require(single_file(SOURCE) and builder.sha256_file(SOURCE) == REVIEWED_BUILDER,
++                "local builder differs from the reviewed v8.1.23 copy")
++        original = manifest(SNAPSHOT_FILES, launcher_sha256)
++        corrected = manifest(hashes, launcher_sha256)
++        modes = {**dict.fromkeys(SNAPSHOT_FILES, "600"), "run-weekly-builder": "500", "SHA256SUMS": "644"}
++        inspect = " && ".join([
++            shlex.join(["cd", TOOLS]), f'test "$(pwd -P)" = {TOOLS}',
++            'test -O . && test "$(/usr/bin/stat -c %a .)" = 700',
++            *(f'test -f {name} && test ! -L {name} && test -O {name} && '
++              f'test "$(/usr/bin/stat -c %a:%h {name})" = {mode}:1' for name, mode in modes.items()),
 +        ])
-         check = self.call("exec", self.box, "--timeout", "30", "--", command)
-         expected = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
-@@ -204,4 +222,11 @@
-         require(check["stdout"] == expected + f"{launcher_sha256}  run-weekly-builder\n",
-                 "remote launcher SHA-256 differs from the controller pin")
++        actual = self.tools_command(inspect + " && " + shlex.join(["/usr/bin/sha256sum", "--", *modes]))
++        require(actual.startswith(original.removesuffix(f"{launcher_sha256}  run-weekly-builder\n")),
++                "remote builder files differ from the trusted copies")
++        require(actual.startswith(original), "remote launcher SHA-256 differs from the controller pin")
++        require(actual == original + hashlib.sha256(original.encode()).hexdigest() + "  SHA256SUMS\n",
++                "remote SHA256SUMS differs from the approved manifest")
++
++        stage = ".catalog-8123"
++        self.tools_command(f"{inspect} && /usr/bin/mkdir -m 700 {stage}")
++        self.call("files", "put", self.box, str(SOURCE), f"{TOOLS}/{stage}/{SOURCE.name}")
++        upload = f"{stage}/{SOURCE.name}"
++        command = " && ".join([
++            inspect, check_manifest(original),
++            f'test ! -L {stage} && test -O {stage} && test "$(/usr/bin/stat -c %a {stage})" = 700',
++            f'test -f {upload} && test ! -L {upload} && test -O {upload} && '
++            f'test "$(/usr/bin/stat -c %h {upload})" = 1',
++            f'test "$(/usr/bin/sha256sum {upload})" = "{REVIEWED_BUILDER}  {upload}"',
++            "set -C", "umask 077", f"printf %s {shlex.quote(corrected)} > {stage}/SHA256SUMS",
++            f"/usr/bin/chmod 600 {upload}", f"/usr/bin/chmod 644 {stage}/SHA256SUMS",
++            f"/usr/bin/mv -T {upload} build_candidate.py", f"/usr/bin/mv -T {stage}/SHA256SUMS SHA256SUMS",
++            f"/usr/bin/rmdir {stage}", inspect, check_manifest(corrected),
++            shlex.join(["/usr/bin/sha256sum", "--", *modes]),
++        ])
++        require(self.tools_command(command) == corrected + hashlib.sha256(corrected.encode()).hexdigest() + "  SHA256SUMS\n",
++                "installed files differ from the approved v8.1.23 copies")
 +
 +    def build(self, pins, hashes, launcher_sha256):
-+        self.verify_tools(SNAPSHOT_FILES, launcher_sha256)
-+        require(not SOURCE.is_symlink() and SOURCE.is_file() and builder.sha256_file(SOURCE) == REVIEWED_BUILDER,
-+                "local builder differs from the reviewed v8.1.23 copy")
-+        self.call("files", "put", self.box, str(SOURCE), f"{TOOLS}/{SOURCE.name}")
-+        self.verify_tools(hashes, launcher_sha256)
++        self.stage_tools(hashes, launcher_sha256)
          args = [s for k, v in pins.items() for s in ("--" + k.replace("_", "-"), v)]
          launch = shlex.join(["timeout", "--kill-after=15", "2700", f"{TOOLS}/run-weekly-builder",
-@@ -304,4 +329,7 @@
+@@ -304,4 +372,7 @@
              "receipt upstream or patch pins disagree with the requested build")
      require(receipt["build"]["builder_files"] == hashes, "receipt identifies a different builder")
 +    for lane in ("stock", "patched"):
@@ -145,10 +195,10 @@
 +                f"receipt lacks the approved {lane} source correction")
      commit = receipt["candidate"]["commit"]
      require(isinstance(commit, str) and builder.SHA_RE.fullmatch(commit), "invalid candidate commit")
-@@ -395,5 +423,9 @@
+@@ -395,5 +466,9 @@
      try:
          boat = Boat()
-+        require(all(not (HERE / name).is_symlink() and (HERE / name).is_file() for name in builder.BUILDER_FILES),
++        require(all(single_file(HERE / name) for name in builder.BUILDER_FILES),
 +                "expected regular local builder files")
          hashes = {name: builder.sha256_file(HERE / name) for name in builder.BUILDER_FILES}
 +        require(hashes == {**SNAPSHOT_FILES, SOURCE.name: REVIEWED_BUILDER},

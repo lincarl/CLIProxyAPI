@@ -7,7 +7,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BASE = "536af13ed5eac6386b7b77410eff6cbd3ae1ba61"
-ADAPTER_SHA256 = "2cc5cc7398b7ef116014a5e8b2cb68dfd67b2ea62dd9e9a2e3afb7bf1db77d78"
+ADAPTER_SHA256 = "c980d4c1328dd2ee680e45df2a21c89b14f6d4ac8174ff576325badb41f6e352"
 BUILDER_SHA256 = "dd7e38897789d0f152bc93b575c402c361571f7dcc2aa43b0522071ae8c55784"
 FILES = ("boat_candidate.py", "build_candidate.py", "lane.sh", "lane.Dockerfile", "runtime.Dockerfile", "netcheck.py")
 
