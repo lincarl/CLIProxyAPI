@@ -134,12 +134,21 @@ Use the six approved pins, private output, snapshot UUID and launcher digest
 from [Build on Boat](README.md#build-on-boat). The base of
 `patches/claude-v8.1.23` equals the release above.
 
-Before any upload, the adapter checks the launcher and all five original files
-on the private clone, including `build_candidate.py` at
-`6307ee09b898422f4cf3e48d9ca019df85118c421cfbbd317b3ea53b4224f205`.
-It uploads only the reviewed builder from beside the adapter, checks all six
-remote hashes again and invokes the same launcher. The clone is disposable.
+Before upload, the adapter checks all six original files and the exact
+`SHA256SUMS` bytes on the disposable private clone. It rejects links and
+unexpected permissions. After staging the reviewed builder, it rechecks the
+originals and generates the manifest from trusted pins. Only the builder
+entry changes. The adapter verifies the installed files and runs
+`sha256sum --check SHA256SUMS` before invoking the unchanged launcher.
 The snapshot stays untouched. There is no local fallback.
+
+| File | Expected SHA-256 |
+| --- | --- |
+| Original `build_candidate.py` | `6307ee09b898422f4cf3e48d9ca019df85118c421cfbbd317b3ea53b4224f205` |
+| Reviewed `build_candidate.py` | `dd7e38897789d0f152bc93b575c402c361571f7dcc2aa43b0522071ae8c55784` |
+| Unchanged `run-weekly-builder` | `d93ac81035547b15a442a72047d6ede712070eed6112909ade5a44f7947169e9` |
+| Original `SHA256SUMS` | `bbe852c0044f685bf60ea102c438e773554157a2ab786c54289dd10a3bcfffb1` |
+| One-off `SHA256SUMS` | `4741b8e85305556951803face76e3ec405f8dfaa97a8bcdc5638acbd8b4213bf` |
 
 For a candidate, verify `build.builder_files` against the generated directory.
 Both `lanes.stock.source_correction` and `lanes.patched.source_correction`
