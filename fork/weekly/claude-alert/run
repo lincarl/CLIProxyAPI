@@ -1,0 +1,51 @@
+#!/usr/bin/python3 -IB
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import subprocess
+import sys
+
+HERE = Path(__file__).absolute().parent
+ORIGIN = "@ORIGIN@"
+ZONE = "@DISPLAY_ZONE@"
+STATE = Path("@STATE_DIR@")
+
+
+def protected(path, kind):
+    info = path.lstat()
+    if not kind(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        sys.exit("claude-login-alert: unsafe installation")
+
+
+os.umask(0o077)
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+if sys.argv[1:] not in ([], ["--preview"]):
+    sys.exit("usage: run [--preview]")
+if not ORIGIN.startswith("https://") or ZONE.startswith("@") or not STATE.is_absolute():
+    sys.exit("claude-login-alert: configure a private copy first")
+
+try:
+    if HERE.resolve() != HERE:
+        sys.exit("claude-login-alert: unsafe installation path")
+    protected(HERE, stat.S_ISDIR)
+    for name in ("run", "read-key", "check.py"):
+        protected(HERE / name, stat.S_ISREG)
+    env = {"HOME": str(Path.home()), "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "TZ": "UTC"}
+    result = subprocess.run([HERE / "read-key"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=30)
+    key = re.fullmatch(rb"MANAGEMENT_KEY=([!-~]{1,4096})\n", result.stdout)
+    if key is None:
+        sys.exit("claude-login-alert: invalid helper output")
+    env["MANAGEMENT_KEY"] = key[1].decode("ascii")
+    if sys.argv[1:]:
+        mode = ["--preview"]
+    else:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mode = ["--state-dir", STATE, "--sender", HERE / "send"]
+    args = [sys.executable, "-I", "-B", HERE / "check.py", "--origin", ORIGIN,
+            "--key-env", "MANAGEMENT_KEY", "--time-zone", ZONE, *mode]
+    os.execve(sys.executable, args, env)
+except (OSError, subprocess.SubprocessError):
+    sys.exit("claude-login-alert: helper, state or checker unavailable")
