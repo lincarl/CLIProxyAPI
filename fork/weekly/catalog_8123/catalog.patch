@@ -1,0 +1,157 @@
+--- a/build_candidate.py
++++ b/build_candidate.py
+@@ -1,4 +1,4 @@
+ #!/usr/bin/env python3
+-"""Build a soonest-reset candidate image for an official CLIProxyAPI release.
++"""Build a v8.1.23 candidate with the same catalog correction in both lanes.
+
+ Checks the official tags and the fork's patch branch against the given commits,
+@@ -30,4 +30,11 @@
+ FORK_URL = "https://github.com/lincarl/CLIProxyAPI.git"
+ CONTRACT_PATH = "fork/soonest-reset/contract.py"
++RELEASE = {"tag": "v8.1.23", "upstream_commit": "60c4f9a7395c20c140d244740a766158137efbae"}
++SOURCE_CORRECTION = {
++    "path": "internal/registry/models/codex_client_models.json",
++    "model": "gpt-5.5", "removed_input_modality": "audio",
++    "before_sha256": "ba257446383f27e44a5060a14ca4f10cb1164013db0015d037bbfc7a1b0dfb72",
++    "after_sha256": "57047b58522a8df383653dd003718a040dd6fba9361e5ddf3dac97d018e3cc12",
++}
+ GO_IMAGE = "docker.io/library/golang:1.26-bookworm"
+ RUNTIME_IMAGE = "docker.io/library/debian:bookworm"
+@@ -186,6 +193,6 @@
+ def parse_args(argv):
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    parser.add_argument("--tag", required=True, type=stable_tag, help="official stable tag to build, vMAJOR.MINOR.PATCH")
+-    parser.add_argument("--upstream-commit", required=True, type=full_sha, help="commit the official tag must point to")
++    parser.add_argument("--tag", required=True, type=stable_tag, choices=[RELEASE["tag"]])
++    parser.add_argument("--upstream-commit", required=True, type=full_sha, choices=[RELEASE["upstream_commit"]])
+     parser.add_argument("--patch-base-tag", required=True, type=stable_tag, help="official tag the patch series sits on")
+     parser.add_argument("--patch-base-commit", required=True, type=full_sha, help="commit the patch base tag must point to")
+@@ -249,4 +256,25 @@
+
+
++def correct_catalog(src):
++    name = SOURCE_CORRECTION["path"]
++    path = os.path.join(src, name)
++    original = read_regular(src, name, 2 << 20)
++    if original is None or hashlib.sha256(original).hexdigest() != SOURCE_CORRECTION["before_sha256"]:
++        raise Stop("refused", f"{name} differs from the original v8.1.23 catalog")
++    head, model, tail = original.partition(b'"slug": "gpt-5.5"')
++    corrected = head + model + tail.replace(b'"image",\n        "audio"\n      ]', b'"image"\n      ]', 1)
++    if hashlib.sha256(corrected).hexdigest() != SOURCE_CORRECTION["after_sha256"]:
++        raise Stop("refused", f"{name} correction differs from the approved bytes")
++    with os.fdopen(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "wb") as target:
++        info = os.fstat(target.fileno())
++        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++            raise Stop("refused", f"{name} must be a single regular file")
++        target.write(corrected)
++        target.truncate()
++    if read_regular(src, name, len(corrected)) != corrected:
++        raise Stop("error", f"could not verify the corrected {name}")
++    return SOURCE_CORRECTION.copy()
++
++
+ def tail(path, lines=25):
+     try:
+@@ -915,4 +943,5 @@
+                            env={"PATH": SAFE_PATH, "LC_ALL": "C"}), "git.log", "unpacking the source")
+         os.remove(archive)
++        correction = correct_catalog(os.path.join(context, "src"))
+         for tool, source in (("lane.sh", os.path.join(self.tools, "lane.sh")), ("contract.py", self.contract),
+                              ("netcheck.py", os.path.join(self.tools, "netcheck.py"))):
+@@ -928,5 +957,5 @@
+         if sealing:
+             raise Stop("error", f"the {name} lane's contract evidence does not hold: {'; '.join(sealing)}; see {dest}")
+-        lane.update(name=name, commit=commit, flakes=None, probes=[],
++        lane.update(name=name, commit=commit, source_correction=correction, flakes=None, probes=[],
+                     flake_sources={path: self.blob_id(commit, path) for f in KNOWN_FLAKES for path in f["sources"]})
+         if lane["build"] != 0:
+@@ -1017,5 +1046,5 @@
+         repeat = None if lane["go_test_retry"] is None else {
+             "exit": lane["go_test_retry"], "log_sha256": digest("go-test-retry.log", READ_LIMITS["go-test.log"])}
+-        return {"commit": lane["commit"],
++        return {"commit": lane["commit"], "source_correction": lane["source_correction"],
+                 "gofmt": {"exit": lane["gofmt"], "log_sha256": digest("checked/build/gofmt.log")},
+                 "build": {"exit": lane["build"], "log_sha256": digest("checked/build/build.log")},
+--- a/boat_candidate.py
++++ b/boat_candidate.py
+@@ -1,4 +1,4 @@
+ #!/usr/bin/env python3
+-"""Run the weekly candidate builder in one private clone of a pinned Boat snapshot."""
++"""Stage the v8.1.23 catalog correction in a disposable private Boat clone."""
+
+ import argparse
+@@ -6,4 +6,5 @@
+ import datetime
+ import functools
++import hashlib
+ import json
+ import os
+@@ -22,4 +23,15 @@
+
+ HERE = Path(__file__).resolve().parent
++SNAPSHOT_FILES = {
++    "build_candidate.py": "6307ee09b898422f4cf3e48d9ca019df85118c421cfbbd317b3ea53b4224f205",
++    "lane.sh": "2e48dd09d765bd1e1f1e4d2f0eabb39a7fb8cb1e70c5207e539a28ac15a4383f",
++    "lane.Dockerfile": "a242e729ab184679cc2b7afe9be40fe6f0d49e50993f92e1e642ce78c1e831bd",
++    "runtime.Dockerfile": "f47af87e2e7620af6a1b910d1e484d71ed03f896b91158295f77b65a1708c3a0",
++    "netcheck.py": "e40f2efad879a46e0453b94fb13768c12724b4c94f9667b430e92e3b326d9d97",
++}
++REVIEWED_BUILDER = "dd7e38897789d0f152bc93b575c402c361571f7dcc2aa43b0522071ae8c55784"
++SOURCE = HERE / "build_candidate.py"
++if SOURCE.is_symlink() or not SOURCE.is_file() or hashlib.sha256(SOURCE.read_bytes()).hexdigest() != REVIEWED_BUILDER:
++    sys.exit("expected the reviewed v8.1.23 builder beside the adapter")
+ sys.path.insert(0, str(HERE))
+ import build_candidate as builder
+@@ -68,5 +80,6 @@
+     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+     for key, validator in PIN_TYPES.items():
+-        parser.add_argument("--" + key.replace("_", "-"), required=True, type=validator)
++        choices = [builder.RELEASE[key]] if key in builder.RELEASE else None
++        parser.add_argument("--" + key.replace("_", "-"), required=True, type=validator, choices=choices)
+     parser.add_argument("--output", required=True, type=builder.private_empty_dir)
+     parser.add_argument("--snapshot-id", required=True, type=uuid.UUID)
+@@ -196,6 +209,11 @@
+                     raise Failure("Boat cleanup unconfirmed") from None
+
+-    def build(self, pins, hashes, launcher_sha256):
+-        command = shlex.join(["cd", TOOLS]) + " && " + shlex.join(["/usr/bin/sha256sum", "--", *hashes, "run-weekly-builder"])
++    def verify_tools(self, hashes, launcher_sha256):
++        names = [*hashes, "run-weekly-builder"]
++        command = " && ".join([
++            f"test ! -L {TOOLS}", shlex.join(["cd", TOOLS]),
++            *(f"test -f {name} && test ! -L {name}" for name in names),
++            shlex.join(["/usr/bin/sha256sum", "--", *names]),
++        ])
+         check = self.call("exec", self.box, "--timeout", "30", "--", command)
+         expected = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+@@ -204,4 +222,11 @@
+         require(check["stdout"] == expected + f"{launcher_sha256}  run-weekly-builder\n",
+                 "remote launcher SHA-256 differs from the controller pin")
++
++    def build(self, pins, hashes, launcher_sha256):
++        self.verify_tools(SNAPSHOT_FILES, launcher_sha256)
++        require(not SOURCE.is_symlink() and SOURCE.is_file() and builder.sha256_file(SOURCE) == REVIEWED_BUILDER,
++                "local builder differs from the reviewed v8.1.23 copy")
++        self.call("files", "put", self.box, str(SOURCE), f"{TOOLS}/{SOURCE.name}")
++        self.verify_tools(hashes, launcher_sha256)
+         args = [s for k, v in pins.items() for s in ("--" + k.replace("_", "-"), v)]
+         launch = shlex.join(["timeout", "--kill-after=15", "2700", f"{TOOLS}/run-weekly-builder",
+@@ -304,4 +329,7 @@
+             "receipt upstream or patch pins disagree with the requested build")
+     require(receipt["build"]["builder_files"] == hashes, "receipt identifies a different builder")
++    for lane in ("stock", "patched"):
++        require(receipt["lanes"][lane].get("source_correction") == builder.SOURCE_CORRECTION,
++                f"receipt lacks the approved {lane} source correction")
+     commit = receipt["candidate"]["commit"]
+     require(isinstance(commit, str) and builder.SHA_RE.fullmatch(commit), "invalid candidate commit")
+@@ -395,5 +423,9 @@
+     try:
+         boat = Boat()
++        require(all(not (HERE / name).is_symlink() and (HERE / name).is_file() for name in builder.BUILDER_FILES),
++                "expected regular local builder files")
+         hashes = {name: builder.sha256_file(HERE / name) for name in builder.BUILDER_FILES}
++        require(hashes == {**SNAPSHOT_FILES, SOURCE.name: REVIEWED_BUILDER},
++                "local builder files differ from the approved v8.1.23 copies")
+         with boat.clone(args.snapshot_id):
+             command = boat.build(pins, hashes, args.launcher_sha256)

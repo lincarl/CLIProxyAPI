@@ -41,8 +41,14 @@ gate that stops it.
 | Branch | Holds | Who changes it |
 | --- | --- | --- |
 | `main` | A mirror of official `main` | Only the Sunday run, by fast-forward. Never commit to it. |
-| `patches/soonest-reset` | Only the routing patch series, with its contract and notes under `fork/soonest-reset/`, linear on an official stable tag | A person, through review. The updater builds only the approved tip commit. |
+| `patches/claude-v8.1.23` | Planned Claude series on official v8.1.23. It combines [#8948](https://github.com/router-for-me/CLIProxyAPI/pull/8948), a minimal Claude routing extension and the 72-hour sign-in reminder. | Review the linear series and approve its base, ref and tip together before use. |
+| `patches/soonest-reset` | Archived routing-only series on v8.1.20 | Historical reference. Keep its commits available for comparison. |
 | `ops/weekly-builder` | The tooling in `fork/weekly/`: builder, operator helpers, this runbook | A person, through review. None of it goes into an image. |
+
+The new series keeps the routing contract at `fork/soonest-reset/contract.py`.
+That path and the `soonest-reset` archive names do not select a branch. The
+approved ref and tip do. These instructions describe a planned transition.
+Check the private deployment record to see which version is running.
 
 ## Schedule
 
@@ -71,20 +77,99 @@ to the tooling itself.
 ```sh
 gh api repos/router-for-me/CLIProxyAPI/releases/latest --jq '.tag_name, .draft, .prerelease'
 git ls-remote https://github.com/router-for-me/CLIProxyAPI.git 'refs/tags/<tag>' 'refs/tags/<tag>^{}'
-git ls-remote https://github.com/lincarl/CLIProxyAPI.git refs/heads/patches/soonest-reset
+git ls-remote https://github.com/lincarl/CLIProxyAPI.git refs/heads/patches/claude-v8.1.23
 ```
 
 The `^{}` line, when present, is the commit an annotated tag points to. The
-branch must point to the approved tip. If it moved, approve the new tip
-before building.
+branch must exist and point to the approved tip. If it moved, review and
+approve the new tip before building.
+
+### One-off catalog correction for v8.1.23
+
+Only for `v8.1.23` at `60c4f9a7395c20c140d244740a766158137efbae`,
+the embedded catalog lists `audio` for `gpt-5.5` even though the release's
+own test requires exactly `text` and `image`. The one-off builder follows
+[the one-value correction](https://github.com/dzhng/CLIProxyAPI/commit/660839d38a48529186c3343519281bd58883f1ef).
+It removes `audio` only from that model's `input_modalities` in
+`internal/registry/models/codex_client_models.json`. It leaves the other
+model's audio support intact.
+
+The builder checks and edits the extracted source separately for the stock
+control and the replayed series, before Docker reads either tree. It refuses
+links and unexpected bytes. Both lanes use the corrected catalog. The tag,
+candidate Git tree and bundle stay unchanged, so the bundle alone cannot
+reproduce the built bytes. No application test or expected result changes.
+Both lanes retain the full `go test -json -count=1 ./...`, network checks,
+repeat rules and routing contract. The usual hold and failure rules apply.
+
+From a private checkout with both the release and the original tooling commit
+`536af13ed5eac6386b7b77410eff6cbd3ae1ba61` available locally, run the
+offline checks and create a fresh directory. Keep `dev-temp/` ignored.
+
+```sh
+git show 60c4f9a7395c20c140d244740a766158137efbae:internal/registry/models/codex_client_models.json | sha256sum
+python3 -I -B fork/weekly/catalog_8123/test_catalog.py
+python3 -I -B fork/weekly/catalog_8123/materialize.py
+```
+
+The last command prints the private directory containing the adapter and five
+builder files. Review [the patch](catalog_8123/catalog.patch). From the
+printed directory, check the hashes and both command lines without starting
+a build.
+
+```sh
+sha256sum boat_candidate.py build_candidate.py lane.sh lane.Dockerfile runtime.Dockerfile netcheck.py
+python3 -I -B boat_candidate.py --help
+python3 -I -B build_candidate.py --help
+```
+
+Compare the adapter with `ADAPTER_SHA256` in [materialize.py](catalog_8123/materialize.py)
+and the builder with `REVIEWED_BUILDER` in the adapter. The four supporting
+files must match the original tooling commit. For this staging run only, give
+the normal controller launcher the generated pair together in that directory.
+Use the six approved pins, private output, snapshot UUID and launcher digest
+from [Build on Boat](README.md#build-on-boat). For the planned series the
+patch base equals the release above. Do not change the scheduled configuration.
+
+Before any upload, the adapter checks the launcher and all five original files
+on the private clone, including `build_candidate.py` at
+`6307ee09b898422f4cf3e48d9ca019df85118c421cfbbd317b3ea53b4224f205`.
+It uploads only the reviewed builder from beside the adapter, checks all six
+remote hashes again and invokes the same launcher. The clone is disposable.
+The snapshot stays untouched. There is no local fallback.
+
+For a candidate, verify `build.builder_files` against the generated directory.
+Both `lanes.stock.source_correction` and `lanes.patched.source_correction`
+must identify the file, model and removed input above and these SHA-256 values.
+The adapter checks both records before accepting the bundle.
+
+| Field | Required digest |
+| --- | --- |
+| `before_sha256` | `ba257446383f27e44a5060a14ca4f10cb1164013db0015d037bbfc7a1b0dfb72` |
+| `after_sha256` | `57047b58522a8df383653dd003718a040dd6fba9361e5ddf3dac97d018e3cc12` |
+
+Keep the receipt, archive hashes and exact reviewed tools for independent
+verification. This step only stages a candidate. The normal promotion checks
+still require the matching builder. Never substitute the weekly builder hash
+or edit a receipt to make it pass.
+
+### The next official release
+
+Use the ordinary `fork/weekly/boat_candidate.py` and `build_candidate.py`
+with the approved snapshot and unmodified release catalog. Leave
+`catalog_8123/` out of the scheduled path. Never extend its pins to cover a
+new tag. Confirm the new official commit and approved Claude ref, base and
+tip. Test stock, replay the reviewed series and check the reminder separately.
+If the catalog still fails, stop and investigate the new release.
 
 ### Run the builder by hand
 
-A reproducible example with public values from the time of writing. Official
-v8.1.20 is a lightweight tag on `8aaf875c8dddf577d47f57b01206bdffa255ddbb`,
-and the patch series sits on it.
+Historical routing-only example. Official v8.1.20 is a lightweight tag on
+`8aaf875c8dddf577d47f57b01206bdffa255ddbb`. Check the archived ref before
+reproducing this build.
 
 ```sh
+git ls-remote https://github.com/lincarl/CLIProxyAPI.git refs/heads/patches/soonest-reset
 mkdir -m 700 <new empty output folder>
 python3 -I fork/weekly/build_candidate.py \
   --tag v8.1.20 --upstream-commit 8aaf875c8dddf577d47f57b01206bdffa255ddbb \
@@ -147,8 +232,9 @@ output to `builder.log` next to `output/`.
 
 Tell the lanes apart before acting.
 
-- `stock-failed` from gofmt, the build or go test is about the official
-  release alone. Nothing was replayed, so the patch is not the cause.
+- `stock-failed` from gofmt, the build or go test precedes patch replay.
+  The ordinary control uses the official release alone. The v8.1.23 one-off
+  also applies the catalog correction above.
   `stock-failed` from the contract is different. The stock lane runs the
   contract read from the patch tip, so a contract result that cannot show
   missing support can come from the contract on the patch branch.
@@ -399,11 +485,13 @@ tokens or connection details on a command line or in this branch.
 
 ## When stock passes
 
-`stock-passes` means the official release passed the whole contract without
-the patch. The updater holds the app on its current image. It never switches
-to the stock image by itself, even when this repeats every week. Retiring the
-fork needs a person to verify the official image for the Claude app, change
-the private config, and then retire `patches/soonest-reset`.
+`stock-passes` means the control passed the routing contract before patch
+replay. The updater holds the current image. Even repeated passes say nothing
+about the 72-hour reminder. Before retiring routing changes, separately verify
+that the replacement reports provider-confirmed sign-in deadlines and that
+the checker still delivers and suppresses repeats. Keep the reminder changes
+until an equivalent replacement has been verified and approved. Review the
+remaining series and the build policy before any switch to stock.
 
 ## First deployment
 
@@ -447,5 +535,6 @@ Nothing for `current`. Otherwise:
       it automatically.
 - [ ] The patch branch moved. Review and approve the new tip, or move it back.
 - [ ] An upstream `Dockerfile` change. Review `runtime.Dockerfile`.
-- [ ] `held` because stock passes. Decide on retiring the fork.
-- [ ] A change to `fork/weekly/`. Review it once, then install it.
+- [ ] `held` because stock passes. Review routing and the reminder separately.
+- [ ] A change to `fork/weekly/`. Review it and install only the approved
+      tools for that job. Keep release-specific copies out of scheduled runs.
