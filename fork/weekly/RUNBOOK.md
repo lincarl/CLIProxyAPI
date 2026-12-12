@@ -165,25 +165,47 @@ for the generated adapter and point `builder` at its matching generated
 files against `build.builder_files` in the receipt. Preserve the normal
 maintenance lock, staging, live receipt and deployment record paths.
 
-Use Bubblewrap to mount the one-run config read-only over the normal path
-in a private mount namespace for the helper and its children. The rest of
-the filesystem remains available for the updater's normal writes. Replace
-each quoted path placeholder with a protected absolute path. Use the installed
-updater modules and the two digests recorded independently after the build.
+Use the system instance of systemd to start a transient service as the
+operator with their usual group, home and executable search path. This preserves
+root ownership (UID 0) on parent directories. The helper correctly refuses
+paths where an unprivileged user namespace maps root to UID 65534.
+`BindReadOnlyPaths` mounts the protected one-run config over the normal
+path read-only for this service and its children. The scheduler continues
+to see the original config.
+
+**Verify first.** Replace the quoted placeholders with the operator settings,
+protected absolute paths and both digests recorded independently after the
+build. Use the installed updater modules.
 
 ```sh
-bwrap --bind / / --ro-bind '<one-off-config>' '<normal-config-path>' -- \
+sudo systemd-run --wait --collect --pipe \
+  -p 'User=<operator>' -p 'Group=<group>' -p UMask=0077 \
+  --setenv='HOME=<absolute-home>' \
+  --setenv='PATH=<operator-bin>:/usr/local/bin:/usr/bin:/bin' \
+  -p 'BindReadOnlyPaths=<one-off-config>:<normal-config-path>' \
   '<updater-python>' -I -B '<promote-script>' \
   --adapter-dir '<installed-updater-scripts>' --output '<candidate-output>' \
   --archive-sha256 '<recorded-archive-sha256>' \
   --receipt-sha256 '<recorded-receipt-sha256>'
 ```
 
-Check the verified candidate first. After approval, repeat that exact command
-with `--apply` appended. Keep all [manual promotion checks](#promoting-a-verified-build-by-hand).
-The updater takes its own lock. Stop if the mount or any check fails. Never
-edit controller sources, disable digest checks or replace the scheduler's
-config with the one-run copy.
+**Apply only after verification and approval.** Confirm the candidate identity
+and reuse the same values. The updater takes its own maintenance lock.
+Keep all [manual promotion checks](#promoting-a-verified-build-by-hand).
+Stop if the mount or any check fails. Never edit controller sources, bypass
+ownership or digest checks or replace the scheduler's config with the copy.
+
+```sh
+sudo systemd-run --wait --collect --pipe \
+  -p 'User=<operator>' -p 'Group=<group>' -p UMask=0077 \
+  --setenv='HOME=<absolute-home>' \
+  --setenv='PATH=<operator-bin>:/usr/local/bin:/usr/bin:/bin' \
+  -p 'BindReadOnlyPaths=<one-off-config>:<normal-config-path>' \
+  '<updater-python>' -I -B '<promote-script>' \
+  --adapter-dir '<installed-updater-scripts>' --output '<candidate-output>' \
+  --archive-sha256 '<recorded-archive-sha256>' \
+  --receipt-sha256 '<recorded-receipt-sha256>' --apply
+```
 
 Only after a successful deployment, verify the live receipt and deployment
 record, then update **only the four approved patch pins** above in the normal
@@ -320,8 +342,8 @@ extend the repeat list.
 
 ## Promoting a verified build by hand
 
-For the [v8.1.23 one-off](#promote-the-v8123-one-off), use the isolated
-command above for both verification and application. Otherwise use this
+For the [v8.1.23 one-off](#promote-the-v8123-one-off), use the transient
+service commands above for verification and application. Otherwise use this
 only when a run failed for a reason outside the candidate and a separate
 builder run on the same inputs succeeded. `promote_candidate.py`
 checks that output and then runs the normal `--claude-only` update with that
