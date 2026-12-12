@@ -4,7 +4,10 @@ These are templates for a Linux systemd user service. The Claude patch
 series supplies the checker at `fork/claude-login-alert/check.py`. Install
 that file unchanged from the approved patch commit. It uses the provider's
 reported refresh deadline and warns when the deadline is in the future and
-at most 72 hours away. A missing deadline gives no warning. Routing checks
+at most 72 hours away. It skips disabled, runtime-only and non-OAuth accounts,
+accounts on hold, accounts already requiring sign-in and older listings with
+unknown eligibility. Without a valid refresh deadline it stays silent. It
+never estimates one from account age or access-token expiry. Routing checks
 cannot establish that reminders work.
 
 ## Prepare a private installation
@@ -39,7 +42,9 @@ destinations, logs or state.
    ending in a newline. Return nonzero on failure. Never embed the value in
    scripts, arguments or units. The wrapper allows 30 seconds for the helper
    and gives it only `HOME`, `PATH`, `LANG` and `TZ`. The checker receives the
-   key through its environment and removes it before invoking the sender.
+   key through its environment and removes it from the sender's environment.
+   Trust the sender and delivery client as fully as the checker. They run as
+   the same user and can access that user's files and delivery history.
 3. Make all three executables mode `0700`. Copy the service and timer into a
    private staging directory. Replace every placeholder in the private copies
    only. Use absolute paths without spaces or shell metacharacters. Keep the
@@ -51,13 +56,31 @@ destinations, logs or state.
 | `run` | `@DISPLAY_ZONE@` | `UTC` or an installed IANA zone for the recipient, including daylight saving changes |
 | `run` | `@STATE_DIR@` | Private directory for delivery history |
 | `send` | `@DELIVERY_CLI@` | Absolute executable path in both places. The client must support `send --to … --file - --quiet`. |
-| `send` | `@DESTINATION@` | Delivery route accepted by the client. This argument must contain no secret. |
+| `send` | `@DESTINATION@` | Delivery route accepted by the client. It must contain no secret and must not start with a dash. |
 | Service | `@INSTALL_DIR@` | Directory containing `run`, `send`, `read-key` and `check.py` |
 
 The client must read one UTF-8 line on standard input and exit zero only
 after confirmed delivery. It supplies its own private authorization. A failed
 send or a 60-second timeout leaves the warning eligible for retry. A lost
 confirmation can cause a duplicate.
+
+## Size the service timeout
+
+The checker sends one warning at a time. Budget 30 seconds for the helper,
+allow for the HTTPS request and local work, then add 60 seconds per warning
+that might be due together. The 10-minute limit allows eight full sender
+timeouts with a 30-second request and a minute of margin. If the run times
+out, later accounts can go unchecked. Size for peak demand and measured
+request times.
+
+On failure systemd waits one minute before restarting. The 30-minute start
+limit allows two starts, including manual starts. Even two 10-minute runs,
+two 15-second stops and both retry delays fit within 22 minutes 30 seconds,
+so systemd blocks a third start until the window expires. The next hourly
+tick can try again. If increasing the timeout, keep the start limit interval
+longer than twice the sum of `TimeoutStartSec`, `TimeoutStopSec` and
+`RestartSec`, and shorter than an hour. Otherwise slow failures can restart
+indefinitely or block the next tick.
 
 ## Verify without live delivery
 
@@ -106,6 +129,13 @@ Expect an enabled timer and a successful service exit (`Result=success`,
 `ExecMainStatus=0`). Check again after the next scheduled run. The timer
 ticks at minute 17 of each UTC hour regardless of the display zone. Success
 is silent. Inspect failures privately with `journalctl --user -u
-cliproxyapi-claude-alert.service`. To pause new checks, disable the timer
-with `systemctl --user disable --now cliproxyapi-claude-alert.timer`.
-Keep the delivery history across restarts and upgrades.
+cliproxyapi-claude-alert.service`. The journal identifies the failing stage
+only. Sender output and account details are unavailable there.
+
+To pause checks, disable the timer and stop the service to cancel any active
+run or pending restart. Keep the delivery history across restarts and upgrades.
+
+```sh
+systemctl --user disable --now cliproxyapi-claude-alert.timer
+systemctl --user stop cliproxyapi-claude-alert.service
+```

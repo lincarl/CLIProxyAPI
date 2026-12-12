@@ -20,11 +20,11 @@ class TemplateTest(unittest.TestCase):
         self.key = secrets.token_hex()
         self.env = dict(HOME=str(self.root), PATH=os.defpath, SSLKEYLOGFILE="unused", API_KEY=self.key)
 
-    def install(self):
+    def install(self, destination="test"):
         for name in ("run", "send"):
             source = (HERE / name).read_text()
             for field, value in dict(ORIGIN="https://example.invalid", DISPLAY_ZONE="Asia/Tokyo",
-                                     STATE_DIR=self.state, DELIVERY_CLI=self.delivery, DESTINATION="test").items():
+                                     STATE_DIR=self.state, DELIVERY_CLI=self.delivery, DESTINATION=destination).items():
                 source = source.replace(f"@{field}@", str(value))
             (self.root / name).write_text(source)
             (self.root / name).chmod(0o700)
@@ -77,6 +77,13 @@ assert "SSLKEYLOGFILE" not in os.environ and "API_KEY" not in os.environ
         self.assertEqual(proc.returncode, 1)
         self.assertIn("unsafe installation", proc.stderr)
         self.assertFalse(self.decision.exists())
+
+    def test_destination_starting_with_a_dash_stops_before_delivery(self):
+        self.install(destination="--help")
+        self.delivery.write_text("#!/bin/sh\necho invoked\n")
+        self.delivery.chmod(0o700)
+        proc = subprocess.run([self.root / "send"], env=self.env, input=b"alert\n", capture_output=True)
+        self.assertEqual((proc.returncode, proc.stdout), (1, b""))
 
     def test_sender_forwards_stdin_and_propagates_delivery_failure_without_the_key(self):
         self.install()
