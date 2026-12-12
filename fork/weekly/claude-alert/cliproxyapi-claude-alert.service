@@ -1,6 +1,6 @@
 [Unit]
 Description=Warn before Claude sign-ins expire
-StartLimitIntervalSec=15min
+StartLimitIntervalSec=30min
 StartLimitBurst=2
 
 [Service]
@@ -8,7 +8,7 @@ Type=oneshot
 UMask=0077
 LimitCORE=0
 ExecStart=/usr/bin/python3 -I -B @INSTALL_DIR@/run
-TimeoutStartSec=5min
+TimeoutStartSec=10min
 TimeoutStopSec=15s
 Restart=on-failure
 RestartSec=1min

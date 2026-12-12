@@ -125,8 +125,9 @@ python3 -I -B boat_candidate.py --help
 python3 -I -B build_candidate.py --help
 ```
 
-Compare the adapter with `ADAPTER_SHA256` in [materialize.py](catalog_8123/materialize.py)
-and the builder with `REVIEWED_BUILDER` in the adapter. The four supporting
+The [materializer](catalog_8123/materialize.py) checks `ADAPTER_SHA256` and
+`BUILDER_SHA256` before setting both commands to mode `0700`. Compare the
+builder hash with `REVIEWED_BUILDER` in the adapter. The four supporting
 files must match the original tooling commit. For this staging run only, give
 the normal controller launcher the generated pair together in that directory.
 Use the six approved pins, private output, snapshot UUID and launcher digest
@@ -151,13 +152,42 @@ The adapter checks both records before accepting the bundle.
 | `after_sha256` | `57047b58522a8df383653dd003718a040dd6fba9361e5ddf3dac97d018e3cc12` |
 
 Keep the receipt, archive hashes and exact reviewed tools for independent
-verification. This step only stages a candidate. For a one-off promotion,
-selecting the generated Boat adapter alone is insufficient. In the isolated
-configuration for that run, also point the approved reference builder
-(`builder`) at the matching generated `build_candidate.py`.
-`promote_candidate.py` checks the hashes of that file and its four supporting
-files against `build.builder_files` in the receipt. Stop on any mismatch.
-Never disable digest checks, edit a receipt or change the ordinary scheduler.
+verification. This step only stages a candidate.
+
+### Promote the v8.1.23 one-off
+
+`promote_candidate.py` reads the installed updater's `CLAUDE_LANE_CONFIG`
+path and has no command-line override. Make a protected copy of the normal
+config for this run only. Set the approved `patch_ref`, `patch_tip`,
+`patch_base_tag` and `patch_base_commit`. Select the one-off Boat launcher
+for the generated adapter and point `builder` at its matching generated
+`build_candidate.py`. The helper checks that file and its four supporting
+files against `build.builder_files` in the receipt. Preserve the normal
+maintenance lock, staging, live receipt and deployment record paths.
+
+Use Bubblewrap to mount the one-run config read-only over the normal path
+in a private mount namespace for the helper and its children. The rest of
+the filesystem remains available for the updater's normal writes. Replace
+each quoted path placeholder with a protected absolute path. Use the installed
+updater modules and the two digests recorded independently after the build.
+
+```sh
+bwrap --bind / / --ro-bind '<one-off-config>' '<normal-config-path>' -- \
+  '<updater-python>' -I -B '<promote-script>' \
+  --adapter-dir '<installed-updater-scripts>' --output '<candidate-output>' \
+  --archive-sha256 '<recorded-archive-sha256>' \
+  --receipt-sha256 '<recorded-receipt-sha256>'
+```
+
+Check the verified candidate first. After approval, repeat that exact command
+with `--apply` appended. Keep all [manual promotion checks](#promoting-a-verified-build-by-hand).
+The updater takes its own lock. Stop if the mount or any check fails. Never
+edit controller sources, disable digest checks or replace the scheduler's
+config with the one-run copy.
+
+Only after a successful deployment, verify the live receipt and deployment
+record, then update **only the four approved patch pins** above in the normal
+config. Leave the regular builder, adapter, snapshot and schedule unchanged.
 
 ### The next official release
 
@@ -290,8 +320,10 @@ extend the repeat list.
 
 ## Promoting a verified build by hand
 
-Use this only when a run failed for a reason outside the candidate, and a
-separate builder run on the same inputs succeeded. `promote_candidate.py`
+For the [v8.1.23 one-off](#promote-the-v8123-one-off), use the isolated
+command above for both verification and application. Otherwise use this
+only when a run failed for a reason outside the candidate and a separate
+builder run on the same inputs succeeded. `promote_candidate.py`
 checks that output and then runs the normal `--claude-only` update with that
 build in place of a new one.
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,17 @@ class CatalogTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=tools)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_both_controller_commands_are_owner_only_executables(self):
+        for name in ("boat_candidate.py", "build_candidate.py"):
+            with self.subTest(name=name):
+                self.assertEqual(stat.S_IMODE((tools / name).stat().st_mode), 0o700)
+
+    def test_materializer_refuses_the_original_builder_with_the_one_off_adapter(self):
+        patch = (HERE / "catalog.patch").read_text()
+        (self.root / "catalog.patch").write_text(patch[patch.index("--- a/boat_candidate.py"):])
+        with mock.patch.object(materialize, "HERE", self.root), self.assertRaisesRegex(ValueError, "build_candidate.py"):
+            self.addCleanup(shutil.rmtree, materialize.materialize())
 
     def test_only_the_approved_release_can_start_either_command(self):
         for parse, extra in ((builder.parse_args, {}), (adapter.parse_args, dict(
