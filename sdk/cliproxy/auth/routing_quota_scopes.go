@@ -12,18 +12,15 @@ func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at
 	if !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
 		return false
 	}
-	// A caller can register a populated snapshot before the first managed response.
-	// Save its deadline in the original scope before sparse headers replace it.
-	const weekly = "Anthropic-Ratelimit-Unified-7d-Reset"
+	// A registered snapshot may be the only copy of either window before
+	// the first managed response replaces the raw signals.
 	saved := false
-	if raw := q.Signals[weekly]; raw != "" && q.ObservedAt.After(q.routingResetAt) {
-		key := canonicalModelLookupKey(q.observationModel)
-		if q.ObservedAt.After(q.routingScopes[key].claudeWeekly.received) {
-			saved = q.mergeRoutingScope(QuotaState{
-				ObservedAt: q.ObservedAt, Signals: map[string]string{weekly: raw},
-				observationModel: q.observationModel, observationRouteModel: q.observationRouteModel,
-			})
-		}
+	key := canonicalModelLookupKey(q.observationModel)
+	if q.ObservedAt.After(q.routingResetAt) && q.ObservedAt.After(q.routingScopes[key].ObservedAt) {
+		saved = q.mergeRoutingScope(QuotaState{
+			ObservedAt: q.ObservedAt, Signals: q.Signals,
+			observationModel: q.observationModel, observationRouteModel: q.observationRouteModel,
+		})
 	}
 	next := QuotaState{}
 	if !next.ObserveResponseHeadersForProvider(provider, headers, at) || !hasRoutingWindowObservation(provider, next) {

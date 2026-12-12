@@ -42,10 +42,12 @@ to Home. This patch adds no quota calls or storage.
 ## Lifetime and scope
 
 - The proxy keeps the most recently received valid weekly deadline for ranking
-  until it passes or a newer deadline replaces it. A sparse or malformed reply
-  does not erase it. A late stream cannot replace a newer deadline with its
-  earlier headers. The 45-minute freshness limit still applies to usage and
-  exhaustion. The retained deadline alone cannot clear a newer rejection.
+  until it passes or a newer valid deadline replaces it. A missing, malformed
+  or already expired date at receipt leaves that order intact. A late stream
+  cannot replace a newer deadline with its earlier headers. The 45-minute
+  freshness limit still applies to usage and exhaustion. Sparse replies keep
+  supplied five-hour and weekly evidence at its original age. The retained
+  deadline alone cannot clear a newer rejection.
 - The selector reserves the turn at selection time, even if the request fails.
   Concurrent generations share that reservation. After the reported weekly
   boundary passes, one more turn can learn the next deadline. Corrections no
@@ -58,8 +60,12 @@ to Home. This patch adds no quota calls or storage.
   observation can still cover multiple models. Plugin model restrictions apply.
 - Restarting loses in-memory observations and reservations. Removal and
   re-registration, account replacement and a manual quota reset can also
-  require discovery again. Same-owner refreshes retain observations. Operator
-  verification can retire old evidence. Rebuilding the selector clears its
+  require discovery again. Both `account_uuid` and `accountUuid` identify the
+  Claude account. If tokens rotate during a generation, a matching account
+  identity or unchanged renewal grant lets routing use timestamped headers
+  from that request. They cannot change credential health or start a cooldown.
+  A manual reset or successful operator verification also blocks these late
+  observations in the affected pool. Rebuilding the selector clears its
   reservations, but an available weekly deadline still skips discovery.
 - #8948 retains at most 64 native scopes per credential. A discarded scope can
   lose its deadline. The selector holds 4,096 credential and pool reservations
