@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -20,6 +21,10 @@ import (
 
 const RefreshExpiryField = "refresh_token_expires_at"
 const RefreshExpiryProofField = "claude_refresh_expiry_proof"
+
+var warnExpiryKeyCreation = sync.OnceFunc(func() {
+	log.Warn("Could not create the Claude sign-in deadline signing key. Sign-in reminders need a verified deadline.")
+})
 
 // The installation key is never replaced. A discarded or failed credential save
 // therefore cannot invalidate another login's proof.
@@ -34,6 +39,7 @@ func expiryKey(dir string, create bool) []byte {
 		rand.Read(key)
 		staged := filepath.Join(filepath.Dir(path), ".key-"+rand.Text())
 		if errWrite := misc.WriteFileAtomic(staged, key, 0600); errWrite != nil {
+			warnExpiryKeyCreation()
 			return nil
 		}
 		defer func() {
@@ -44,6 +50,7 @@ func expiryKey(dir string, create bool) []byte {
 		if errLink := os.Link(staged, path); errLink == nil {
 			return key
 		} else if !errors.Is(errLink, os.ErrExist) {
+			warnExpiryKeyCreation()
 			return nil
 		}
 		key, err = os.ReadFile(path)
