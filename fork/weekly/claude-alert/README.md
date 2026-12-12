@@ -111,9 +111,9 @@ relying on the reminder.
 
 After approval, install the rendered service and timer under their original
 names in the job account's `~/.config/systemd/user/` with mode `0600`.
-As that account, verify the units, enable the timer and check the first run.
-Enabling a persistent timer can immediately catch up a missed tick. Starting
-the service manually also allows live delivery.
+As that account, verify the units and enable the timer. The persistent timer
+can immediately catch up a missed tick and deliver live warnings. Check for
+that run before considering a manual start.
 
 ```sh
 systemd-analyze --user verify ~/.config/systemd/user/cliproxyapi-claude-alert.service ~/.config/systemd/user/cliproxyapi-claude-alert.timer
@@ -121,6 +121,25 @@ systemctl --user daemon-reload
 systemctl --user enable --now cliproxyapi-claude-alert.timer
 systemctl --user is-enabled cliproxyapi-claude-alert.timer
 systemctl --user list-timers --all cliproxyapi-claude-alert.timer
+systemctl --user list-jobs cliproxyapi-claude-alert.service
+systemctl --user show cliproxyapi-claude-alert.service \
+  -p ActiveState -p SubState -p ExecMainStartTimestamp -p Result -p ExecMainStatus
+journalctl --user -u cliproxyapi-claude-alert.service --since '30 minutes ago' --no-pager
+```
+
+Compare the timer's `LAST` and `NEXT` times with the service start time and
+journal. **Skip the manual start** if the timer fired when enabled, even if
+the run already finished. Also skip it if a job is queued, the service is starting
+or running, or a retry is pending (`SubState=auto-restart`). A second start
+can consume the [only retry in the 30-minute window](#size-the-service-timeout).
+If unsure, wait for the next tick.
+
+If you need an immediate live check, first confirm that nothing is pending
+and no run started in the last 30 minutes. If the next tick is within
+30 minutes, wait for it to preserve both starts. Otherwise, start the service
+once.
+
+```sh
 systemctl --user start cliproxyapi-claude-alert.service
 systemctl --user show cliproxyapi-claude-alert.service -p Result -p ExecMainStatus
 ```
