@@ -3120,6 +3120,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 
 		if appliedVerification && routingQuotaVerification {
 			supersededRoutingQuota = supersedeVerifiedRoutingQuota(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
+			// A headerless verification can precede the first response in
+			// Claude's shared pool, so there may be no observed scope yet.
+			if supersededRoutingQuota && strings.EqualFold(auth.Provider, "claude") {
+				cfg := m.runtimeConfigSnapshot()
+				verified := auth.Quota.routingVerifiedAt
+				if (cfg == nil || !cfg.Claude.ModelLevelCooling) && verificationStarted.After(verified[claudeSharedVerifyKey]) {
+					verified[claudeSharedVerifyKey] = verificationStarted
+					trimQuotaVerificationWatermarks(verified)
+				}
+			}
 		}
 
 		_ = m.persistLocked(ctx, auth)
