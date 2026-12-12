@@ -14,6 +14,11 @@ var claudeRoutingWindows = []struct {
 	seconds int64
 }{{"5h", 18000}, {"7d", 604800}}
 
+// Keep the calendar for ranking only. It must never extend usage or release a denial.
+type claudeWeeklyDeadline struct {
+	at, received time.Time
+}
+
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
 	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), evidenceHistory: routingQuotaWindowHistory(q, prefix), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"]}
@@ -38,8 +43,12 @@ func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaW
 func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (QuotaState, bool) {
 	dst = dst.Clone()
 	changed := false
+	weekly := src.claudeWeekly
 	for _, window := range claudeRoutingWindows {
 		incoming, present := claudeRoutingWindow(src, window.name, window.seconds)
+		if window.name == "7d" && !incoming.ResetAt.IsZero() && incoming.resetObservedAt.After(weekly.received) {
+			weekly = claudeWeeklyDeadline{at: incoming.ResetAt, received: incoming.resetObservedAt}
+		}
 		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {
 			continue
 		}
@@ -68,6 +77,10 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			exhaustionAt = choice.exhaustionAt
 		}
 		dst.replaceRoutingWindow(src, prefix, exhaustionAt, func(key string) bool { return strings.HasPrefix(key, prefix) })
+		changed = true
+	}
+	if weekly.received.After(resetAt) && weekly.received.After(dst.claudeWeekly.received) {
+		dst.claudeWeekly = weekly
 		changed = true
 	}
 	return dst, changed

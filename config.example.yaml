@@ -200,11 +200,14 @@ access:
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first, earliest-reset
   # earliest-reset prefers the soonest known quota reset within the highest priority tier.
-  # Weekly windows take precedence; otherwise the nearest reported reset is used.
+  # Claude also accepts the existing strategy name "soonest-reset". Both names select earliest-reset.
+  # Claude ranks by weekly reset only. Both 5-hour and weekly limits affect eligibility.
+  # Other providers prefer weekly windows, then the nearest reported reset.
   # Native quota observations and all registered quota plugins (including ZCode) are supported.
-  # Available quota probes run every 15 minutes. Known resets rank ahead of unknown resets.
-  # Equal known resets, or a pool with no known resets, use round-robin; passive-only accounts are not explored.
-  # Observations expire after 45 minutes without a successful probe or passive response.
+  # Available quota probes run every 15 minutes. Usage evidence expires after 45 minutes.
+  # Claude keeps the weekly deadline for ranking until it passes. A missing deadline gets one
+  # ordinary generation to learn it at startup or rollover. Discovery adds no requests.
+  # Known resets then rank ahead of unknown resets. Equal ranks use round-robin.
   # Existing session affinity still applies. No external timer or priority rewriting is needed.
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.

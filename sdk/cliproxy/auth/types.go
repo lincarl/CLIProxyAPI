@@ -386,6 +386,7 @@ type QuotaState struct {
 	routingPools map[string]QuotaState
 	// routingScopes retains independent upstream scopes despite shared cooldown keys.
 	routingScopes map[string]QuotaState
+	claudeWeekly  claudeWeeklyDeadline
 	// routingResetAt rejects pool observations captured before a manual reset.
 	routingResetAt time.Time
 	// routingVerifiedAt retires pre-verification native observations by pool/scope.

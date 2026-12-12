@@ -1890,6 +1890,14 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		}
 		providers = filtered
 	}
+	if !isCountTokensOperationMetadata(pickOpts.Metadata) && slices.Contains(providers, "claude") && !m.HomeEnabled() {
+		if selector := earliestResetSelector(m.Selector()); selector != nil {
+			cfg := m.runtimeConfigSnapshot()
+			ctx = context.WithValue(ctx, claudeDiscoveryKey{}, claudeDiscoveryRequest{
+				discovery: &selector.claude, modelScoped: cfg != nil && cfg.Claude.ModelLevelCooling,
+			})
+		}
+	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick

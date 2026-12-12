@@ -22,3 +22,13 @@ func TestEarliestResetRoutingSelector(t *testing.T) {
 	}
 	selector.(coreauth.StoppableSelector).Stop()
 }
+
+func TestSoonestResetUsesEarliestReset(t *testing.T) {
+	cfg := &internalconfig.Config{}
+	cfg.Routing.Strategy = "soonest-reset"
+	compat := normalizedRoutingRuntimeState(cfg)
+	cfg.Routing.Strategy = "earliest-reset"
+	if !compat.equal(normalizedRoutingRuntimeState(cfg)) {
+		t.Fatalf("switching names would replace the selector with %s", compat.strategy)
+	}
+}
