@@ -70,9 +70,15 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				continue
 			}
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "organization_type", "rate_limit_tier", "refresh_token_expires_at", "claude_refresh_expiry_proof":
-				// These describe the newly authenticated grant.
+			case "organization_type", "rate_limit_tier", "refresh_token_expires_at", "claude_refresh_expiry_proof",
+				"skip_account_profile", "is_setup_token", "setup_token", "scope", "scopes":
 				continue
+			case "auth_kind":
+				kind, _ := v.(string)
+				switch strings.ToLower(strings.TrimSpace(kind)) {
+				case "setup_token", "setup-token":
+					continue
+				}
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(k), "portal") && targetHadOAuthProvider {

@@ -29,6 +29,8 @@ For the same credential, a reported deadline within 60 seconds of a deadline alr
 
 Coverage depends on the management API reporting a valid refresh deadline. Older disk listings can omit both the deadline and eligibility flags. The checker skips those rows and continues with eligible accounts. It uses neither access-token expiry nor account age to estimate a deadline.
 
+A fresh Claude OAuth login keeps operator settings and replaces the previous grant's setup-token flags and scopes. Setup tokens and API keys remain ineligible. If the proxy cannot create its signing key, it logs one warning per process and omits unverified deadlines. A successful login can still proceed.
+
 Alerts link to `/management.html` at the configured origin. To identify the account, match the displayed 16-digit hexadecimal `auth_index` in the credential list. If the index is unavailable, the helper shows the first 12 hexadecimal digits of SHA-256 over the UTF-8 `id` (or `name` when the ID is empty). Labels, paths and other response fields stay out of messages.
 
 A successful scheduled run is silent and exits zero. Errors exit nonzero and write one short diagnostic to stderr. The checker validates the full, unpaginated listing before sending. It rejects truncated responses and listings over 8 MiB.
