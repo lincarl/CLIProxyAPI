@@ -14,22 +14,26 @@ import (
 // EarliestResetSelector spends the earliest known quota reset first, preferring
 // weekly windows when available, across native and plugin quota providers.
 // Explicit priority tiers, transport preferences and session affinity still apply.
-// Equal known resets use round-robin; when no reset is known, all eligible
-// credentials rotate. A known reset takes precedence over an unknown reset.
-// Passive-only providers learn deadlines from traffic, without forced discovery.
+// Claude learns missing weekly deadlines from one ordinary generation per account
+// at startup and after rollover. Equal deadlines rotate.
 type EarliestResetSelector struct {
 	roundRobin RoundRobinSelector
+	claude     claudeDiscovery
 }
 
 // Keep observations across two failed probes without expiring them between polls.
 const routingQuotaMaxAge = 3 * routingQuotaRefreshInterval
 
-func usesEarliestReset(selector Selector) bool {
+func earliestResetSelector(selector Selector) *EarliestResetSelector {
 	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
 		selector = affinity.fallback
 	}
-	_, ok := selector.(*EarliestResetSelector)
-	return ok
+	s, _ := selector.(*EarliestResetSelector)
+	return s
+}
+
+func usesEarliestReset(selector Selector) bool {
+	return earliestResetSelector(selector) != nil
 }
 
 func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
@@ -47,7 +51,12 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	var earliest routingResetChoice
 	for _, candidate := range available {
-		if reset := routingResetForSelection(ctx, candidate, now, routingSelectionModel(ctx, candidate, quotaModel)); reset.betterThan(earliest) {
+		scope := routingSelectionModel(ctx, candidate, quotaModel)
+		reset := routingResetForSelection(ctx, candidate, now, scope)
+		if reserveClaudeDiscovery(ctx, candidate, scope, reset) {
+			return candidate, nil
+		}
+		if reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
@@ -142,7 +151,13 @@ func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now t
 		if !predicate(entry) {
 			continue
 		}
-		if reset := routingResetForSelection(ctx, entry.auth, now, routingSelectionModel(ctx, entry.auth, model)); reset.betterThan(earliest) {
+		scope := routingSelectionModel(ctx, entry.auth, model)
+		reset := routingResetForSelection(ctx, entry.auth, now, scope)
+		if reserveClaudeDiscovery(ctx, entry.auth, scope, reset) {
+			v.lastPicked = entry.auth.ID
+			return entry
+		}
+		if reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
