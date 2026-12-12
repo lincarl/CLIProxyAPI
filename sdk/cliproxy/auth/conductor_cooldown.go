@@ -2347,8 +2347,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					auth.UpdatedAt = now
 				}
 			}
+			if !oldQuotaOwner && m.retainRenewedClaudeQuota(ctx, result, auth, now) {
+				auth.Generation++
+				authSnapshot = auth.Clone()
+			}
 			m.mu.Unlock()
 			releaseMutation()
+			if authSnapshot != nil && m.scheduler != nil {
+				m.scheduler.upsertAuth(authSnapshot)
+			}
 			if !result.stateOnly {
 				m.hook.OnResult(ctx, result)
 			}
