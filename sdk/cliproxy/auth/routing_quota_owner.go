@@ -6,6 +6,18 @@ import (
 	"time"
 )
 
+func routingQuotaIdentity(a *Auth) (email, id string) {
+	email, id = extractAuthIdentity(a)
+	if strings.EqualFold(a.Provider, "claude") {
+		for _, key := range []string{"account_uuid", "accountUuid"} {
+			if uuid := authMetadataString(a, key); uuid != "" {
+				return email, uuid
+			}
+		}
+	}
+	return email, id
+}
+
 // Quota observations belong to an upstream account, not a local file path.
 // Stable account identity or the same renewal grant permits token rotation.
 func routingQuotaOwnerChanged(existing, incoming *Auth, mode updateAuthMode) bool {
@@ -22,8 +34,8 @@ func routingQuotaOwnerChanged(existing, incoming *Auth, mode updateAuthMode) boo
 		field(existing, "api_key") != field(incoming, "api_key") {
 		return true
 	}
-	oldEmail, oldID := extractAuthIdentity(existing)
-	newEmail, newID := extractAuthIdentity(incoming)
+	oldEmail, oldID := routingQuotaIdentity(existing)
+	newEmail, newID := routingQuotaIdentity(incoming)
 	known := oldID != "" && newID != ""
 	if known {
 		if oldID != newID {
