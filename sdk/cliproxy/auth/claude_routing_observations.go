@@ -46,7 +46,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 	weekly := src.claudeWeekly
 	for _, window := range claudeRoutingWindows {
 		incoming, present := claudeRoutingWindow(src, window.name, window.seconds)
-		if window.name == "7d" && !incoming.ResetAt.IsZero() && incoming.resetObservedAt.After(weekly.received) {
+		if window.name == "7d" && incoming.ResetAt.After(incoming.resetObservedAt) && incoming.resetObservedAt.After(weekly.received) {
 			weekly = claudeWeeklyDeadline{at: incoming.ResetAt, received: incoming.resetObservedAt}
 		}
 		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {

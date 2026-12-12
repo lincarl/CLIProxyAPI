@@ -49,6 +49,14 @@ func nativeQuotaVerifyKey(auth *Auth, q QuotaState, model string, root bool) (st
 	return "", "", false
 }
 
+func nativeQuotaVerifiedAt(auth *Auth, key, model string) time.Time {
+	at := auth.Quota.routingVerifiedAt[key]
+	if modelAt := auth.Quota.routingVerifiedAt["model\x00"+canonicalModelLookupKey(model)]; modelAt.After(at) {
+		return modelAt
+	}
+	return at
+}
+
 // A scope watermark retires old native observations in every retained/raw copy
 // and in late completions, without deleting another pool's observation history.
 func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root bool) QuotaState {
@@ -56,10 +64,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	if !ok {
 		return q
 	}
-	at := auth.Quota.routingVerifiedAt[key]
-	if modelAt := auth.Quota.routingVerifiedAt["model\x00"+canonicalModelLookupKey(model)]; modelAt.After(at) {
-		at = modelAt
-	}
+	at := nativeQuotaVerifiedAt(auth, key, model)
 	if at.IsZero() {
 		return q
 	}
