@@ -282,12 +282,30 @@ func routingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, maxAge time.
 }
 
 func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *RoutingQuotaSnapshot {
+	return routingViewForAuth(auth, now, model...).snapshot
+}
+
+func routingViewForAuth(auth *Auth, now time.Time, model ...string) routingQuotaView {
 	if auth == nil {
-		return nil
+		return routingQuotaView{}
 	}
 	normalized := routingSnapshotWindows(normalizedRoutingSnapshotAfterVerify(auth.Quota.Routing, model...), now, 0, model...)
-	passive := routingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, 0, model...)
-	return routingSnapshotWindows(reconcileRoutingSources(normalized, passive, model...), now, routingQuotaMaxAge, model...)
+	native := routingQuotaAuthForModel(auth, model...)
+	passive := routingSnapshotWindows(passiveRoutingQuota(native, model...), now, 0, model...)
+	view := routingQuotaView{snapshot: routingSnapshotWindows(reconcileRoutingSources(normalized, passive, model...), now, routingQuotaMaxAge, model...)}
+	if strings.EqualFold(auth.Provider, "claude") {
+		var weekly claudeWeeklyDeadline
+		if native != nil && !native.Quota.claudeWeekly.received.After(now) {
+			weekly = native.Quota.claudeWeekly
+		}
+		if normalized != nil && normalized.ObservedAt.After(weekly.received) {
+			if choice := routingResetForSnapshot(normalized, now, model...); choice.rank == 1 {
+				weekly.at = choice.at
+			}
+		}
+		view.weekly = weekly.at
+	}
+	return view
 }
 
 func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
@@ -329,8 +347,9 @@ func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []Routi
 }
 
 type routingResetChoice struct {
-	at   time.Time
-	rank int
+	at       time.Time
+	rank     int
+	rollover time.Time
 }
 
 func (c routingResetChoice) betterThan(other routingResetChoice) bool {
