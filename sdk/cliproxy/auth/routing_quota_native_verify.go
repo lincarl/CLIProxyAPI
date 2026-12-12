@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const claudeSharedVerifyKey = "claude\x00"
+
 func nativeQuotaVerifyKey(auth *Auth, q QuotaState, model string, root bool) (string, string, bool) {
 	switch strings.ToLower(auth.Provider) {
 	case "devin":
@@ -25,7 +27,7 @@ func nativeQuotaVerifyKey(auth *Auth, q QuotaState, model string, root bool) (st
 		if !(sameCanonicalModelKey(q.observationModel, model) || root && q.observationModel == "") || !hasRoutingWindowObservation("claude", q) {
 			return "", "", false
 		}
-		return "claude\x00" + canonicalModelKey(q.observationModel), "", true
+		return claudeSharedVerifyKey + canonicalModelKey(q.observationModel), "", true
 	case "codex":
 		candidate := *auth
 		candidate.Quota = q
