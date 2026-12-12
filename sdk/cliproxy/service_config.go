@@ -92,7 +92,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	switch strings.ToLower(strings.TrimSpace(cfg.Routing.Strategy)) {
 	case "weighted-round-robin", "weightedroundrobin", "wrr":
 		state.strategy = "weighted-round-robin"
-	case "earliest-reset":
+	case "earliest-reset", "soonest-reset":
 		state.strategy = "earliest-reset"
 	case "fill-first", "fillfirst", "ff":
 		state.strategy = "fill-first"

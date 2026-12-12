@@ -12,12 +12,29 @@ func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at
 	if !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
 		return false
 	}
+	// A caller can register a populated snapshot before the first managed response.
+	// Save its deadline in the original scope before sparse headers replace it.
+	const weekly = "Anthropic-Ratelimit-Unified-7d-Reset"
+	saved := false
+	if raw := q.Signals[weekly]; raw != "" && q.ObservedAt.After(q.routingResetAt) {
+		key := canonicalModelLookupKey(q.observationModel)
+		if q.ObservedAt.After(q.routingScopes[key].claudeWeekly.received) {
+			saved = q.mergeRoutingScope(QuotaState{
+				ObservedAt: q.ObservedAt, Signals: map[string]string{weekly: raw},
+				observationModel: q.observationModel, observationRouteModel: q.observationRouteModel,
+			})
+		}
+	}
 	next := QuotaState{}
 	if !next.ObserveResponseHeadersForProvider(provider, headers, at) || !hasRoutingWindowObservation(provider, next) {
-		return false
+		return saved
 	}
 	next.observationModel, next.observationRouteModel = model, route
-	key := canonicalModelLookupKey(model)
+	return q.mergeRoutingScope(next) || saved
+}
+
+func (q *QuotaState) mergeRoutingScope(next QuotaState) bool {
+	key := canonicalModelLookupKey(next.observationModel)
 	var changed bool
 	next, changed = mergeClaudeRoutingObservation(q.routingScopes[key], next, q.routingResetAt)
 	if !changed {
@@ -75,7 +92,7 @@ func sameRoutingScopes(a, b QuotaState) bool {
 	}
 	for key, scope := range a.routingScopes {
 		other, ok := b.routingScopes[key]
-		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) || !maps.EqualFunc(scope.poolObservedAt, other.poolObservedAt, time.Time.Equal) || !sameRoutingWindowHistory(scope, other) {
+		if !ok || scope.claudeWeekly != other.claudeWeekly || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) || !maps.EqualFunc(scope.poolObservedAt, other.poolObservedAt, time.Time.Equal) || !sameRoutingWindowHistory(scope, other) {
 			return false
 		}
 	}

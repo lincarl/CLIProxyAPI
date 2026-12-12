@@ -89,6 +89,9 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 			}
 		}
 	} else {
+		if !q.claudeWeekly.received.After(at) {
+			q.claudeWeekly = claudeWeeklyDeadline{}
+		}
 		for _, window := range claudeRoutingWindows {
 			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 			retireHistory(component)
