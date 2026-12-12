@@ -66,7 +66,7 @@ func (m *Manager) retainRenewedClaudeQuota(ctx context.Context, result Result, a
 	if cfg := m.runtimeConfigSnapshot(); cfg != nil && cfg.Claude.ModelLevelCooling && !result.CredentialScope {
 		scope, route = canonicalModelKey(dispatch.model), canonicalModelKey(result.RouteModel)
 	}
-	verified := nativeQuotaVerifiedAt(auth, "claude\x00"+scope, dispatch.model)
+	verified := nativeQuotaVerifiedAt(auth, claudeSharedVerifyKey+scope, dispatch.model)
 	headers, receipts := logging.GetResponseHeaderObservations(ctx)
 	at := quotaHeaderObservationTime("claude", headers, receipts, time.Time{})
 	if !dispatch.started.After(verified) || !at.After(verified) || at.After(now) {
