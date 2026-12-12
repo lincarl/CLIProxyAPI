@@ -1,0 +1,111 @@
+# Hourly Claude sign-in reminders
+
+These are templates for a Linux systemd user service. The Claude patch
+series supplies the checker at `fork/claude-login-alert/check.py`. Install
+that file unchanged from the approved patch commit. It uses the provider's
+reported refresh deadline and warns when the deadline is in the future and
+at most 72 hours away. A missing deadline gives no warning. Routing checks
+cannot establish that reminders work.
+
+## Prepare a private installation
+
+Use a dedicated account with a persistent user manager, Python 3.11 or newer
+at `/usr/bin/python3`, time zone data and a trusted HTTPS certificate chain.
+Keep the account's installation and state directories separate, mode `0700`,
+on local storage under trusted parents without symlinks. Use a distinct state
+directory per management origin. Never commit rendered files, helper output,
+destinations, logs or state.
+
+1. Verify the approved patch tip against `patches/claude-v8.1.23` as in the
+   [runbook](../RUNBOOK.md#resolve-the-inputs-independently). Extract the
+   checker and its tests by that full commit ID into an empty private folder.
+   Run both offline suites. The checker's tests use synthetic listings and a
+   fake sender. The template tests exercise preview, helper errors, file
+   permissions and sender failures.
+
+   ```sh
+   git archive <approved-patch-commit> fork/claude-login-alert | tar -xf - -C <private-source-dir>
+   python3 -I -B -m unittest discover -s <private-source-dir>/fork/claude-login-alert
+   python3 -I -B fork/weekly/claude-alert/test_templates.py
+   install -m 600 <private-source-dir>/fork/claude-login-alert/check.py <install-dir>/check.py
+   git show <approved-patch-commit>:fork/claude-login-alert/check.py | sha256sum
+   sha256sum <install-dir>/check.py
+   ```
+
+   Require identical digests. Repeat this check when the approved patch changes.
+2. Copy `run` and `send` beside `check.py`. Provide a private executable named
+   `read-key` there. It takes no arguments, reads the key from the account's
+   protected secret store and prints exactly one `MANAGEMENT_KEY=` assignment
+   ending in a newline. Return nonzero on failure. Never embed the value in
+   scripts, arguments or units. The wrapper allows 30 seconds for the helper
+   and gives it only `HOME`, `PATH`, `LANG` and `TZ`. The checker receives the
+   key through its environment and removes it before invoking the sender.
+3. Make all three executables mode `0700`. Copy the service and timer into a
+   private staging directory. Replace every placeholder in the private copies
+   only. Use absolute paths without spaces or shell metacharacters. Keep the
+   quoted values free of quotes, backslashes and newlines.
+
+| File | Placeholder | Private setting |
+| --- | --- | --- |
+| `run` | `@ORIGIN@` | HTTPS management origin, with optional port and no path or credentials |
+| `run` | `@DISPLAY_ZONE@` | `UTC` or an installed IANA zone for the recipient, including daylight saving changes |
+| `run` | `@STATE_DIR@` | Private directory for delivery history |
+| `send` | `@DELIVERY_CLI@` | Absolute executable path in both places. The client must support `send --to … --file - --quiet`. |
+| `send` | `@DESTINATION@` | Delivery route accepted by the client. This argument must contain no secret. |
+| Service | `@INSTALL_DIR@` | Directory containing `run`, `send`, `read-key` and `check.py` |
+
+The client must read one UTF-8 line on standard input and exit zero only
+after confirmed delivery. It supplies its own private authorization. A failed
+send or a 60-second timeout leaves the warning eligible for retry. A lost
+confirmation can cause a duplicate.
+
+## Verify without live delivery
+
+First use a separate test installation with a synthetic HTTPS management
+listing, a test key helper and a fresh state directory. Point both client
+placeholders at a private fake executable that consumes stdin, records only
+the number of deliveries and can return a chosen exit status. Use an eligible
+Claude test account with a deadline in the next 72 hours.
+
+```sh
+<test-install-dir>/run --preview
+<test-install-dir>/run
+```
+
+Preview should print the warning in the selected zone without sending or
+creating state. Make the fake client fail on the second command. Require a
+nonzero exit. Switch the fake to success and run the second command twice
+more. Expect one retry and no further delivery for the same deadline.
+Keep the test state separate from live state.
+
+Before enabling delivery, run `<install-dir>/run --preview` privately against
+the approved origin. It makes the authenticated read and prints all eligible
+warnings, including ones already delivered. An empty preview can mean no
+eligible deadlines. Verify that the server reports refresh deadlines before
+relying on the reminder.
+
+## Enable scheduled delivery
+
+After approval, install the rendered service and timer under their original
+names in the job account's `~/.config/systemd/user/` with mode `0600`.
+As that account, verify the units, enable the timer and check the first run.
+Enabling a persistent timer can immediately catch up a missed tick. Starting
+the service manually also allows live delivery.
+
+```sh
+systemd-analyze --user verify ~/.config/systemd/user/cliproxyapi-claude-alert.service ~/.config/systemd/user/cliproxyapi-claude-alert.timer
+systemctl --user daemon-reload
+systemctl --user enable --now cliproxyapi-claude-alert.timer
+systemctl --user is-enabled cliproxyapi-claude-alert.timer
+systemctl --user list-timers --all cliproxyapi-claude-alert.timer
+systemctl --user start cliproxyapi-claude-alert.service
+systemctl --user show cliproxyapi-claude-alert.service -p Result -p ExecMainStatus
+```
+
+Expect an enabled timer and a successful service exit (`Result=success`,
+`ExecMainStatus=0`). Check again after the next scheduled run. The timer
+ticks at minute 17 of each UTC hour regardless of the display zone. Success
+is silent. Inspect failures privately with `journalctl --user -u
+cliproxyapi-claude-alert.service`. To pause new checks, disable the timer
+with `systemctl --user disable --now cliproxyapi-claude-alert.timer`.
+Keep the delivery history across restarts and upgrades.

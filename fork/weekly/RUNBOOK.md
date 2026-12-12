@@ -41,14 +41,15 @@ gate that stops it.
 | Branch | Holds | Who changes it |
 | --- | --- | --- |
 | `main` | A mirror of official `main` | Only the Sunday run, by fast-forward. Never commit to it. |
-| `patches/claude-v8.1.23` | Planned Claude series on official v8.1.23. It combines [#8948](https://github.com/router-for-me/CLIProxyAPI/pull/8948), a minimal Claude routing extension and the 72-hour sign-in reminder. | Review the linear series and approve its base, ref and tip together before use. |
+| `patches/claude-v8.1.23` | Claude series based on official v8.1.23. It combines [#8948](https://github.com/router-for-me/CLIProxyAPI/pull/8948), a minimal Claude routing extension and the 72-hour sign-in reminder. | Review the linear series and approve its base, ref and tip together before use. |
 | `patches/soonest-reset` | Archived routing-only series on v8.1.20 | Historical reference. Keep its commits available for comparison. |
 | `ops/weekly-builder` | The tooling in `fork/weekly/`: builder, operator helpers, this runbook | A person, through review. None of it goes into an image. |
 
-The new series keeps the routing contract at `fork/soonest-reset/contract.py`.
+The Claude series keeps the routing contract at `fork/soonest-reset/contract.py`.
 That path and the `soonest-reset` archive names do not select a branch. The
-approved ref and tip do. These instructions describe a planned transition.
-Check the private deployment record to see which version is running.
+approved ref and tip do. Only the private deployment record establishes what
+is live. See [Hourly Claude sign-in reminders](claude-alert/README.md) for
+the separate checker, sender and timer installation.
 
 ## Schedule
 
@@ -91,14 +92,15 @@ the embedded catalog lists `audio` for `gpt-5.5` even though the release's
 own test requires exactly `text` and `image`. The one-off builder follows
 [the one-value correction](https://github.com/dzhng/CLIProxyAPI/commit/660839d38a48529186c3343519281bd58883f1ef).
 It removes `audio` only from that model's `input_modalities` in
-`internal/registry/models/codex_client_models.json`. It leaves the other
-model's audio support intact.
+`internal/registry/models/codex_client_models.json`. All other entries
+remain unchanged.
 
 The builder checks and edits the extracted source separately for the stock
 control and the replayed series, before Docker reads either tree. It refuses
 links and unexpected bytes. Both lanes use the corrected catalog. The tag,
 candidate Git tree and bundle stay unchanged, so the bundle alone cannot
-reproduce the built bytes. No application test or expected result changes.
+reproduce the built bytes. The correction skips no application tests and
+changes no expected results.
 Both lanes retain the full `go test -json -count=1 ./...`, network checks,
 repeat rules and routing contract. The usual hold and failure rules apply.
 
@@ -128,8 +130,8 @@ and the builder with `REVIEWED_BUILDER` in the adapter. The four supporting
 files must match the original tooling commit. For this staging run only, give
 the normal controller launcher the generated pair together in that directory.
 Use the six approved pins, private output, snapshot UUID and launcher digest
-from [Build on Boat](README.md#build-on-boat). For the planned series the
-patch base equals the release above. Do not change the scheduled configuration.
+from [Build on Boat](README.md#build-on-boat). The base of
+`patches/claude-v8.1.23` equals the release above.
 
 Before any upload, the adapter checks the launcher and all five original files
 on the private clone, including `build_candidate.py` at
@@ -149,9 +151,13 @@ The adapter checks both records before accepting the bundle.
 | `after_sha256` | `57047b58522a8df383653dd003718a040dd6fba9361e5ddf3dac97d018e3cc12` |
 
 Keep the receipt, archive hashes and exact reviewed tools for independent
-verification. This step only stages a candidate. The normal promotion checks
-still require the matching builder. Never substitute the weekly builder hash
-or edit a receipt to make it pass.
+verification. This step only stages a candidate. For a one-off promotion,
+selecting the generated Boat adapter alone is insufficient. In the isolated
+configuration for that run, also point the approved reference builder
+(`builder`) at the matching generated `build_candidate.py`.
+`promote_candidate.py` checks the hashes of that file and its four supporting
+files against `build.builder_files` in the receipt. Stop on any mismatch.
+Never disable digest checks, edit a receipt or change the ordinary scheduler.
 
 ### The next official release
 

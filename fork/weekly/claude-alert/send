@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+unset MANAGEMENT_KEY API_KEY SSLKEYLOGFILE
+destination='@DESTINATION@'
+case "$destination" in ''|@*@) exit 1 ;; esac
+case '@DELIVERY_CLI@' in /*) ;; *) exit 1 ;; esac
+exec '@DELIVERY_CLI@' send --to "$destination" --file - --quiet

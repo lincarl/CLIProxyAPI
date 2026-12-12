@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Claude sign-in deadlines hourly
+
+[Timer]
+OnCalendar=*-*-* *:17:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
