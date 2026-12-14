@@ -340,24 +340,32 @@ tree.
 
 ## Weekly Go tests
 
-`WEEKLY_TESTS` in [build_candidate.py](build_candidate.py) lists the exact
-packages and top-level tests for both lanes. `PATCH_TESTS` adds requirements
-only after replay. They cover Codex, Claude, Messages, OpenAI-compatible
-Chat Completions and Responses, sign-in, quota, routing, session affinity,
-failover, streaming and the shared paths those use. This includes HTTP and
-Codex Responses WebSockets. The AIStudio relay, separate tunnel, Home-only,
-plugin-only and other provider suites are outside this gate. A Claude quota
-test using plugin data still checks Claude behavior.
+Both lanes build the full server. [The builder](build_candidate.py) reads
+Go test declarations from each pinned tree. `REQUIRED_TESTS` names the
+packages and required checks for both lanes. `PATCH_TESTS` adds requirements
+after replay. New tests in the dedicated and shared packages run automatically.
+In mixed packages listed in `SHARED_FILES`, the builder selects Codex, Claude,
+Anthropic and SIWC tests by file or test name plus the listed shared files.
+Coverage includes server startup, sign-in, Messages, Chat Completions,
+Responses, streaming, quota, routing, session affinity and failover.
 
-Each lane runs `go test -json -count=1 -run` once with an anchored list of
-names and explicit packages. All subtests of those names run. Go still
-compiles whole test packages and runs their initialization and `TestMain`.
-Both lanes build the full server. A build failure, nonzero test exit, skip,
-unexpected test, incomplete run or invalid event stops the build. There is
-no retry. Inspect `go-test.log` for the package and test that failed.
+Keep Codex Live transport and Responses WebSockets. Exclude other providers,
+the AIStudio relay, separate tunnel, Home-only and plugin-only cases, including
+named subtests. Go matches slash-separated components, so the filters check
+four levels of subtests. The log check rejects out-of-scope matches at any
+depth. Shared assertions can use other fixtures, including normalized quota
+observations. The server exit helper runs only as a child. The optional TLS
+capture needs an external proxy.
+Review new packages, mixed files, subtest names and platform build tags when
+updating these rules. Discovery assumes gofmt-style top-level `Test` functions
+and the Linux builder. Go compiles whole test packages and runs `TestMain`.
 
-New top-level tests need an explicit entry. Review renames, removals and
-name collisions across the selected packages when updating the lists.
+Each package runs once in a group with matching `-run` and `-skip` filters.
+The isolated container writes one `go test -json -count=1` log across groups.
+Every selected test and package must run and pass. A nonzero exit, skip,
+unexpected test, incomplete run or invalid event stops the build without
+retry. The adapter verifies the recorded log hash and required checks.
+
 Keep the 21 Claude routing checks and verify the
 [reminder separately](claude-alert/README.md). Run `go test ./...` on
 the desired source tree only when explicitly requested.
