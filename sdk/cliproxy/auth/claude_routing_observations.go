@@ -34,6 +34,9 @@ func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaW
 		zero := 0.0
 		w.RemainingFraction = &zero
 	}
+	if w.RemainingFraction != nil && *w.RemainingFraction == 0 && !w.ResetAt.After(w.observedAt) {
+		w.ResetAt = time.Time{}
+	}
 	w.healthyStatus = w.RemainingFraction == nil && (status == "allowed" || status == "allowed_warning")
 	return w, !w.ResetAt.IsZero() || w.RemainingFraction != nil || w.healthyStatus
 }
