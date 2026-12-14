@@ -265,6 +265,9 @@ def passing_go_log(lane):
         events.append(dict(Action="start", Package=package))
         for test in tests:
             events.append(dict(Action="run", Package=package, Test=test))
+            for child in bc.REQUIRED_CHILDREN.get((package.removeprefix(MODULE + "/"), test), ()):
+                events.append(dict(Action="run", Package=package, Test=test + "/" + child))
+                events.append(dict(Action="pass", Package=package, Test=test + "/" + child))
             events.append(dict(Action="pass", Package=package, Test=test))
         events.append(dict(Action="pass", Package=package))
     return "".join(json.dumps(event) + "\n" for event in events)
@@ -864,6 +867,9 @@ class GoEvidenceTest(unittest.TestCase):
             "internal/translator/claude/openai/responses/new": "TestConvertOpenAIRequestToClaude_AppendOnlyHistoryKeepsTranslatedPrefix",
             "sdk/api/handlers/claude/new": "TestNewMessage",
             "internal/signature/claude_new": "TestNewSignature",
+            "internal/runtime/executor/xai_executor": "TestApplyPatchActualCodexExecutorNativePassthrough",
+            "sdk/cliproxy/auth/meta_refresh": "TestResolveCodexAPIKeyConfigIgnoresFileBackedAuthWithSharedBaseURL",
+            "sdk/cliproxy/auth/metadata_merge": "TestMergeCurrentAuthMetadata",
             "internal/runtime/executor/codex_new": "TestNewRequest",
             "internal/runtime/executor/issue": "TestClaudeNewRequest",
             "internal/runtime/executor/websocket_new": "TestNewConnection",
@@ -877,6 +883,10 @@ class GoEvidenceTest(unittest.TestCase):
             "internal/runtime/executor/helps/relay_sse_buffer": "TestNewRelayCase",
             "internal/runtime/executor/helps/utls_client": "TestClaudeCodeTLSClientHelloCapture",
             "sdk/cliproxy/auth/routing_quota": "TestRoutingQuotaPluginDelegationRemainsStrategyLocal",
+            "sdk/auth/credential_registry": "TestRefreshCredentialSkipsMetaWithExistingKey",
+            "sdk/cliproxy/auth/metadata_merge_old": "TestMergeExistingAuthMetadataMetaDoesNotRestoreOldKey",
+            "sdk/api/handlers/openai/openai_responses_websocket_routing_quota": "TestResponsesWebsocketPublishedAliasPinHonorsSourceCooldown",
+            "internal/registry/static_model_lookup": "TestLookupStaticModelInfoWithChannelQualifier",
             "sdk/cliproxy/auth/home_scheduler": "TestOtherScheduler",
             "sdk/cliproxy/auth/conductor": "TestDevinRefreshClearsOmittedQuotaDeadlines",
             "internal/api/server_tunnel": TUNNEL_TEST,
@@ -890,7 +900,7 @@ class GoEvidenceTest(unittest.TestCase):
                         for path, name in (included | excluded).items()]
         selected, args = bc.go_test_plan("stock", declarations)
         self.assertEqual(selected - bc.selected_go_tests("stock"),
-                         {(os.path.dirname(path), name) for path, name in included.items()})
+                         {(os.path.dirname(path), name) for path, name in included.items()} - bc.selected_go_tests("stock"))
         for path, name in (included | excluded).items():
             matches = [bool(re.search(run, name) and not re.search(skip, name))
                        for run, skip, packages in zip(args[::3], args[1::3], args[2::3])
@@ -899,6 +909,18 @@ class GoEvidenceTest(unittest.TestCase):
         self.assertIn("incomplete", bc.go_log_problem("stock", passing_go_log("stock"), selected))
         for subtest in ("Home_renewal", "home_enabled_returns_404", "home_503_bound_auth_unavailable"):
             self.assertRegex(subtest, bc.SUBTEST_SKIP)
+
+    def test_claude_failover_requires_the_exact_child(self):
+        root = "TestSessionAffinityMixedRouteCrossProviderTransitions"
+        child = root + "/antigravity_to_claude_does_not_pin_claude"
+        other = root + "/claude_to_antigravity_pins_antigravity"
+        for lane in ("stock", "patched"):
+            log = passing_go_log(lane)
+            self.assertIsNone(bc.go_log_problem(lane, log))
+            for replacement in ("", other, child + "_extra"):
+                changed = "\n".join(line.replace(child, replacement) for line in log.splitlines()
+                                    if replacement or child not in line)
+                self.assertIn("go test", bc.go_log_problem(lane, changed) or "")
 
     def test_quota_tables_keep_native_and_normalized_provider_observations(self):
         root = "TestRoutingQuotaSameWindowUpdatePreservesDenialBasis"

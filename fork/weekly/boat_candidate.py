@@ -30,7 +30,7 @@ ORIGINAL = {
     "netcheck.py": "e40f2efad879a46e0453b94fb13768c12724b4c94f9667b430e92e3b326d9d97",
 }
 UPDATES = {
-    "build_candidate.py": "97acb8b081993bd310703be18edee8037c06bd84c57e6b755995bab034afdf68",
+    "build_candidate.py": "25a67a8a95e80d64dada3e73803538aefcb893d81a68d33030b33664e40b1681",
     "lane.sh": "b87b9b37e7897bcbaafa978dda02a21f8114fa8f4b110330b3d61f058a4ea0b9",
 }
 CURRENT = {**ORIGINAL, **UPDATES}
