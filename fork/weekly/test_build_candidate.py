@@ -867,6 +867,7 @@ class GoEvidenceTest(unittest.TestCase):
             "internal/translator/claude/openai/responses/new": "TestConvertOpenAIRequestToClaude_AppendOnlyHistoryKeepsTranslatedPrefix",
             "sdk/api/handlers/claude/new": "TestNewMessage",
             "internal/signature/claude_new": "TestNewSignature",
+            "internal/registry/static_model_lookup": "TestLookupStaticModelInfoWithChannelQualifier",
             "internal/runtime/executor/xai_executor": "TestApplyPatchActualCodexExecutorNativePassthrough",
             "sdk/cliproxy/auth/meta_refresh": "TestResolveCodexAPIKeyConfigIgnoresFileBackedAuthWithSharedBaseURL",
             "sdk/cliproxy/auth/metadata_merge": "TestMergeCurrentAuthMetadata",
@@ -886,7 +887,7 @@ class GoEvidenceTest(unittest.TestCase):
             "sdk/auth/credential_registry": "TestRefreshCredentialSkipsMetaWithExistingKey",
             "sdk/cliproxy/auth/metadata_merge_old": "TestMergeExistingAuthMetadataMetaDoesNotRestoreOldKey",
             "sdk/api/handlers/openai/openai_responses_websocket_routing_quota": "TestResponsesWebsocketPublishedAliasPinHonorsSourceCooldown",
-            "internal/registry/static_model_lookup": "TestLookupStaticModelInfoWithChannelQualifier",
+            "internal/runtime/executor/apply_patch_integration": "TestApplyPatchFailurePreservesUpstreamUsage",
             "sdk/cliproxy/auth/home_scheduler": "TestOtherScheduler",
             "sdk/cliproxy/auth/conductor": "TestDevinRefreshClearsOmittedQuotaDeadlines",
             "internal/api/server_tunnel": TUNNEL_TEST,
@@ -909,6 +910,18 @@ class GoEvidenceTest(unittest.TestCase):
         self.assertIn("incomplete", bc.go_log_problem("stock", passing_go_log("stock"), selected))
         for subtest in ("Home_renewal", "home_enabled_returns_404", "home_503_bound_auth_unavailable"):
             self.assertRegex(subtest, bc.SUBTEST_SKIP)
+
+    def test_registry_parent_is_required_without_other_provider_children(self):
+        test = "TestLookupStaticModelInfoWithChannelQualifier"
+        for lane in ("stock", "patched"):
+            self.assertIn(("internal/registry", test), bc.selected_go_tests(lane))
+            log = passing_go_log(lane)
+            self.assertIsNone(bc.go_log_problem(lane, log))
+            missing = "\n".join(line for line in log.splitlines() if test not in line)
+            self.assertIn("incomplete", bc.go_log_problem(lane, missing) or "")
+        for child in ("devin", "copilot", "meta-direct", "meta-buffered-sse"):
+            self.assertRegex(child, bc.SUBTEST_SKIP)
+        self.assertNotRegex("metadata-preserved", bc.SUBTEST_SKIP)
 
     def test_claude_failover_requires_the_exact_child(self):
         root = "TestSessionAffinityMixedRouteCrossProviderTransitions"
