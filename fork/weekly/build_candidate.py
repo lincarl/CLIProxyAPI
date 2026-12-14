@@ -74,7 +74,8 @@ REQUIRED_TESTS = {
     "internal/config": ("TestCodexWebsocketCompressionConfig",),
     "internal/httpwire": ("TestFlushResponsePreservesMiddlewareBeforeUnwrap",),
     "internal/logging": ("TestWithFreshResponseHeadersHolderIsolatesAttempts",),
-    "internal/registry": ("TestAvailableModelsKeepsHealthyProviderDuringCredentialQuota",),
+    "internal/registry": ("TestAvailableModelsKeepsHealthyProviderDuringCredentialQuota",
+                          "TestLookupStaticModelInfoWithChannelQualifier"),
     "internal/runtime/executor": (
         "TestApplyPatchActualCodexExecutorNativePassthrough",
         "TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
@@ -168,7 +169,7 @@ MIXED_ONLY = re.compile(r"grok|kimi|plugin|metasignature|formeta_|routedmetatarg
                         r"openai_(speech|videos|decisions)|openai_compat_executor_video|handlers_speech|"
                         r"conductor_speech|response_model_rewriter_interaction|issue7513_|service_snapshot_runtime_state", re.I)
 SUBTEST_SKIP = (r"(?i:home($|[^=]|=true)|aistudio|antigravity|copilot|deepseek|devin|gemini|google.?ultra|grok|interactions|"
-                r"kimi|muse|vertex|xai|(^|_)meta($|_))")
+                r"kimi|muse|vertex|xai|(^|_)meta($|[_-]))")
 QUOTA_FIXTURES = {"TestClaudeDiscoveryKeepsSuppliedDeadlines", "TestRoutingQuotaLatePublicationRespectsPriorBoundary",
                   "TestRoutingQuotaSameWindowUpdatePreservesDenialBasis"}
 OTHER_CASES = {
@@ -176,7 +177,7 @@ OTHER_CASES = {
     "TestCodexSharedFormatNonOpenAIIncludeIsolation_Issue7833",
     "TestStripThinkingConfig_SnakeCaseAndCamelCaseContainers",
     "TestSummaryConfig_SnakeCaseAndCamelCaseContainers",
-    "TestLookupStaticModelInfoWithChannelQualifier",
+    "TestApplyPatchFailurePreservesUpstreamUsage",
     "TestApplyPatchRepairOrdinaryEmptyHTTPPassthrough",
     "TestApplyPatchRepairResponsesSourceTerminalHTTP",
     "TestApplyPatchRepairResponsesSourceTerminalNonStream",
