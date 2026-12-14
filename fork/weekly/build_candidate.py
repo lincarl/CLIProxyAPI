@@ -59,7 +59,7 @@ WEEKLY_TESTS = {
         "TestClaudeModelListCloakingConfigHotReload",
         "TestCodexCallbackRejectsSIWCState",
         "TestCodexLiveRoutesRequireAuthAndAreRegistered",
-        "TestManagementV8SessionAffinityAccessControlAndNoV0Route",
+        "TestManagementV8SessionAffinityRelease",
         "TestServerAppliesClaudeToolSearchSwitch",
         "TestServerCodexAPIKeyResponsesStreamingRequestLog",
         "TestServerResponsesStreamingRequestLogCapturesUpstreamSections",
@@ -251,7 +251,7 @@ WEEKLY_TESTS = {
         "TestManagerAuthenticateDeniedErrorEndsProviderChainAndPreservesStatus",
     ),
     "sdk/api/handlers": (
-        "TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode",
+        "TestBuildErrorResponseBodyWithError_TerminalAuthEnforcesContractOnJSONInput",
         "TestEnrichAuthSelectionError_DefaultsTo503WithContext",
         "TestExecuteStreamWithAuthManager_AllowsSplitOpenAIResponsesSSEEventLines",
         "TestExecuteStreamWithAuthManager_CancelDuringSynchronousBootstrap",
@@ -306,7 +306,7 @@ WEEKLY_TESTS = {
         "TestServiceApplyConfigRuntimeSessionAffinityRebindOnModelsUpdatesInPlaceAndPreservesBindings",
     ),
     "sdk/cliproxy/auth": (
-        "TestCodexAutoRefreshRequiresRenewalCredential",
+        "TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue",
         "TestCodexStructuredModelNotFound_SessionAffinityReleased",
         "TestCodexTerminalEvent_EndToEndCooldownAndAffinity",
         "TestIssue6742_CodexProactiveRefreshBeforeSevenDayInvalidation",
