@@ -60,6 +60,11 @@ def fake_boat(args):
             print('{"event":')
             return 1
         emit({"event": "ready", "id": BOX if case != "changed-id" else "bx_98765432"})
+    elif command == "info":
+        assert args == [BOX]
+        row = json.loads((home / "clone").read_text())
+        emit({"sandbox": dict(row, access="owner", snapshots=case == "snapshots-on",
+                              team="shared" if case == "team" else None, holdsCreatorLogins=case == "logins")})
     elif command == "list":
         row = json.loads((home / "clone").read_text())
         assert args == ["--all", "--label", "run=" + row["labels"]["run"]]
@@ -109,6 +114,28 @@ def fake_boat(args):
                 return proc.returncode
     elif command == "files":
         action, box, remote, destination = args
+        if action == "put":
+            assert box == BOX
+            target = home / "sandbox" / Path(destination).relative_to("/home/user")
+            assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+            assert not target.exists()
+            if target.name == "lane.sh" and case == "second-upload-fails":
+                return 1
+            shutil.copyfile(remote, target)
+            target.chmod(0o644)
+            if target.name == "lane.sh":
+                if case == "bad-upload":
+                    target.write_bytes(b"partial")
+                if case == "linked-upload":
+                    (home / "alias").hardlink_to(target)
+                if case == "unexpected-stage-file":
+                    (target.parent / "extra").touch()
+                if case == "changed-original":
+                    (target.parent.parent / "netcheck.py").write_bytes(b"drift")
+                if case == "changed-manifest":
+                    (target.parent.parent / "SHA256SUMS").write_bytes(b"drift")
+            emit({"bytes": Path(remote).stat().st_size})
+            return 0
         assert action == "get" and box == BOX
         parts = Path(remote).relative_to(REMOTE)
         assert ".." not in parts.parts
@@ -134,6 +161,7 @@ sys.path.insert(0, str(HERE))
 
 class BoatTest(unittest.TestCase):
     def setUp(self, go_log=None):
+        historical = go_log is not None
         if go_log is None:
             from test_build_candidate import passing_go_log
             go_log = passing_go_log
@@ -143,7 +171,7 @@ class BoatTest(unittest.TestCase):
         self.output = self.home / "out"
         self.output.mkdir(mode=0o700)
         self.fixture = self.home / "fixture"
-        tools = self.home / "sandbox/cliproxyapi-builder"
+        self.tools = tools = self.home / "sandbox/cliproxyapi-builder"
         tools.mkdir(parents=True)
         for name in FILES:
             shutil.copyfile(HERE / name, tools / name)
@@ -187,6 +215,15 @@ shutil.copytree(home/"fixture", out, dirs_exist_ok=True)
 sys.exit(int((home/"code").read_text()))
 """)
         launcher.chmod(0o700)
+        if not historical:
+            tools.chmod(0o700)
+            for name in FILES:
+                (tools / name).chmod(0o600)
+            launcher.write_text(launcher.read_text().replace("home = Path", """import subprocess
+subprocess.run(["/usr/bin/sha256sum", "--check", "SHA256SUMS"], cwd=Path(__file__).parent, check=True)
+home = Path"""))
+            launcher.chmod(0o500)
+            self.write_manifest()
         self.launcher_sha256 = digest(launcher)
         (self.home / "pins").write_text(json.dumps(PINS))
         boat = self.home / "boat"
@@ -194,7 +231,19 @@ sys.exit(int((home/"code").read_text()))
                                                        "--fake-boat"]) + ' "$@"\n')
         boat.chmod(0o700)
 
-    def invoke(self, case="normal", code=0, stderr_pipe=subprocess.PIPE, **overrides):
+    def write_manifest(self):
+        manifest = self.tools / "SHA256SUMS"
+        manifest.write_bytes(subprocess.check_output(["sha256sum", *FILES, "run-weekly-builder"], cwd=self.tools))
+        manifest.chmod(0o644)
+
+    def original_tools(self):
+        base = "14fafbe76bfe8178f91c13e4a28894f9212df1b2"
+        for name in ("build_candidate.py", "lane.sh"):
+            (self.tools / name).write_bytes(subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{base}:fork/weekly/{name}"], cwd=HERE))
+        self.write_manifest()
+
+    def invoke(self, case="normal", code=0, stderr_pipe=subprocess.PIPE, adapter_dir=None, **overrides):
         (self.fixture / "result.json").write_text(json.dumps(self.result))
         (self.fixture / "receipt.json").write_text(json.dumps(self.receipt))
         (self.home / "case").write_text(case)
@@ -205,7 +254,7 @@ sys.exit(int((home/"code").read_text()))
         env = dict(PATH=f"{self.home}:/usr/bin:/bin", HOME=str(self.home), SSH_AUTH_SOCK="unrelated",
                    BOAT_API_URL="https://invalid.invalid", BOAT_ORG="unrelated", BOAT_API_KEY="unrelated",
                    GH_TOKEN="unrelated", HTTPS_PROXY="unrelated")
-        proc = subprocess.run([sys.executable, "-I", "-B", str(HERE/"boat_candidate.py"), *args],
+        proc = subprocess.run([sys.executable, "-I", "-B", str((adapter_dir or HERE) / "boat_candidate.py"), *args],
                               env=env, stdout=subprocess.PIPE, stderr=stderr_pipe, text=True, timeout=30)
         self.assertNotIn("secret-api-response", proc.stdout + (proc.stderr or ""))
         calls = self.home / "calls"
@@ -215,12 +264,84 @@ sys.exit(int((home/"code").read_text()))
     def test_candidate_keeps_recovery_evidence_private_and_byte_identical(self):
         proc = self.invoke()
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertFalse(any("put" in cmd for cmd in self.calls))
         for file in self.fixture.rglob("*"):
             if file.is_file():
                 copy = self.output / file.relative_to(self.fixture)
                 self.assertEqual(copy.read_bytes(), file.read_bytes())
                 self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
         self.assertTrue((self.home / "deleted").exists())
+
+    def test_original_clone_gets_only_reviewed_builder_and_lane_before_launch(self):
+        expected = (self.tools / "SHA256SUMS").read_bytes()
+        self.original_tools()
+        proc = self.invoke()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        puts = [cmd for cmd in self.calls if "put" in cmd]
+        self.assertEqual([Path(cmd[-1]).name for cmd in puts], ["build_candidate.py", "lane.sh"])
+        self.assertEqual((self.tools / "SHA256SUMS").read_bytes(), expected)
+        for name in FILES:
+            self.assertEqual((self.tools / name).read_bytes(), (HERE / name).read_bytes())
+            self.assertEqual(stat.S_IMODE((self.tools / name).stat().st_mode), 0o600)
+        self.assertEqual(set(p.name for p in self.tools.iterdir()), {*FILES, "run-weekly-builder", "SHA256SUMS"})
+        self.assertTrue((self.home / "deleted").exists())
+
+    def test_untrusted_or_partly_updated_clone_never_uploads_or_launches(self):
+        for case in ("manifest", "original-manifest", "symlink", "hardlink", "mode", "directory",
+                     "mixed", "stale-manifest", "stale-stage", "snapshots-on", "team", "logins"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case in ("original-manifest", "mixed", "stale-manifest"):
+                    self.original_tools()
+                if case in ("manifest", "original-manifest"):
+                    with (self.tools / "SHA256SUMS").open("ab") as file:
+                        file.write(b"\n")
+                elif case == "symlink":
+                    path = self.tools / "run-weekly-builder"
+                    path.symlink_to(path.rename(self.home / "original"))
+                elif case == "hardlink":
+                    (self.home / "alias").hardlink_to(self.tools / "SHA256SUMS")
+                elif case == "mode":
+                    (self.tools / "lane.sh").chmod(0o644)
+                elif case == "directory":
+                    self.tools.chmod(0o755)
+                elif case == "mixed":
+                    shutil.copyfile(HERE / "lane.sh", self.tools / "lane.sh")
+                    self.write_manifest()
+                elif case == "stale-manifest":
+                    for name in FILES:
+                        shutil.copyfile(HERE / name, self.tools / name)
+                elif case == "stale-stage":
+                    (self.tools / ".weekly-stage").mkdir()
+                self.refused(case)
+                self.assertFalse(any("put" in cmd or "--detach" in cmd for cmd in self.calls))
+
+    def test_failed_or_changed_upload_leaves_both_originals_in_place(self):
+        for case in ("second-upload-fails", "bad-upload", "linked-upload", "unexpected-stage-file",
+                     "changed-original", "changed-manifest"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.original_tools()
+                names = ("build_candidate.py", "lane.sh")
+                originals = [digest(self.tools / name) for name in names]
+                self.refused(case)
+                self.assertEqual(sum("put" in cmd for cmd in self.calls), 2)
+                self.assertFalse(any("--detach" in cmd for cmd in self.calls))
+                self.assertEqual([digest(self.tools / name) for name in names], originals)
+
+    def test_matching_local_and_remote_drift_is_refused_before_cloning(self):
+        copy = self.home / "local"
+        copy.mkdir()
+        for name in (*FILES, "boat_candidate.py"):
+            shutil.copyfile(HERE / name, copy / name)
+        for folder in (copy, self.tools):
+            (folder / "lane.sh").write_bytes(b"changed")
+        self.write_manifest()
+        self.receipt["build"]["builder_files"]["lane.sh"] = digest(copy / "lane.sh")
+        proc = self.invoke(adapter_dir=copy)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("local builder", proc.stderr)
+        self.assertEqual(self.calls, [])
 
     def test_hold_preserves_original_result_and_log_without_reading_receipt(self):
         self.result.update(status="stock-passes", exit_code=10, stage="stock", details={})
@@ -294,8 +415,11 @@ sys.exit(int((home/"code").read_text()))
 
     def test_launcher_hash_mismatch_stops_before_launch(self):
         launcher = self.home / "sandbox/cliproxyapi-builder/run-weekly-builder"
+        launcher.chmod(0o700)
         with launcher.open("a") as script:
             script.write("\n")
+        launcher.chmod(0o500)
+        self.write_manifest()
         self.refused("normal", reason="launcher SHA-256 differs")
         self.assertFalse((self.home / "exit").exists())
 

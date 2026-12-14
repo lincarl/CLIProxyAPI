@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import datetime
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,35 @@ import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
+ORIGINAL = {
+    "build_candidate.py": "6307ee09b898422f4cf3e48d9ca019df85118c421cfbbd317b3ea53b4224f205",
+    "lane.sh": "2e48dd09d765bd1e1f1e4d2f0eabb39a7fb8cb1e70c5207e539a28ac15a4383f",
+    "lane.Dockerfile": "a242e729ab184679cc2b7afe9be40fe6f0d49e50993f92e1e642ce78c1e831bd",
+    "runtime.Dockerfile": "f47af87e2e7620af6a1b910d1e484d71ed03f896b91158295f77b65a1708c3a0",
+    "netcheck.py": "e40f2efad879a46e0453b94fb13768c12724b4c94f9667b430e92e3b326d9d97",
+}
+UPDATES = {
+    "build_candidate.py": "a99e0b25ba9f2f96fcbefb86502883f0727e60349a591d912e2cf5cf93949b34",
+    "lane.sh": "cf873c881bb524e326a2986493f39bdb99d75d71a605f27d0df4bbbccb2e0d8f",
+}
+CURRENT = {**ORIGINAL, **UPDATES}
+
+
+def reviewed_bytes(name):
+    fd = os.open(HERE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1 << 20:
+            data = source.read()
+            if hashlib.sha256(data).hexdigest() == CURRENT[name]:
+                return data
+    raise ValueError(f"unreviewed local builder file {name}")
+
+
+try:
+    reviewed_bytes("build_candidate.py")
+except (OSError, ValueError):
+    sys.exit("expected the reviewed local builder beside the adapter")
 sys.path.insert(0, str(HERE))
 import build_candidate as builder
 
@@ -89,6 +119,20 @@ def timeout(signum, frame):
 
 def interrupt(signum, frame):
     raise Interrupted("Boat build interrupted")
+
+
+def checksums(hashes):
+    return "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+
+
+def file_check(name, mode):
+    return (f'test -f {name} && test ! -L {name} && test -O {name} && '
+            f'test "$(/usr/bin/stat -c %a:%h {name})" = {mode}:1')
+
+
+def verify_manifest(expected):
+    return (f"printf %s {shlex.quote(expected)} | /usr/bin/cmp - SHA256SUMS && "
+            "/usr/bin/sha256sum --check SHA256SUMS")
 
 
 class Boat:
@@ -171,6 +215,11 @@ class Boat:
                       "--label", "run=" + self.run_id, "--name", self.name, events=self.creation_event, seconds=180)
             require(self.ready, "Boat did not confirm the clone was ready")
             self.check_snapshot(snapshot)
+            info = self.call("info", self.box)["sandbox"]
+            require(info["id"] == self.box and info["name"] == self.name and info["labels"]["run"] == self.run_id
+                    and info["access"] == "owner" and info["team"] is None
+                    and info["snapshots"] is False and info["holdsCreatorLogins"] is False,
+                    "expected a private disposable Boat clone for this run")
             yield
         finally:
             self.deadline = time.monotonic() + 45
@@ -195,14 +244,63 @@ class Boat:
                 if not original_failure:
                     raise Failure("Boat cleanup unconfirmed") from None
 
-    def build(self, pins, hashes, launcher_sha256):
-        command = shlex.join(["cd", TOOLS]) + " && " + shlex.join(["/usr/bin/sha256sum", "--", *hashes, "run-weekly-builder"])
-        check = self.call("exec", self.box, "--timeout", "30", "--", command)
-        expected = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
-        require(type(check.get("exitCode")) is int and check["exitCode"] == 0 and check["stdout"].startswith(expected),
+    def tools_command(self, *steps):
+        result = self.call("exec", self.box, "--timeout", "30", "--", " && ".join(steps))
+        require(type(result.get("exitCode")) is int and result["exitCode"] == 0
+                and not result.get("stdoutTruncated"), "remote tool verification failed")
+        return result["stdout"]
+
+    def stage_tools(self, launcher):
+        launcher_line = f"{launcher}  run-weekly-builder\n"
+        original, current = checksums(ORIGINAL) + launcher_line, checksums(CURRENT) + launcher_line
+        stage = ".weekly-stage"
+        clean = f"test ! -e {stage} && test ! -L {stage}"
+        modes = {**dict.fromkeys(CURRENT, "600"), "run-weekly-builder": "500", "SHA256SUMS": "644"}
+        inspect = " && ".join([
+            f"cd {TOOLS}", f'test "$(pwd -P)" = {TOOLS}',
+            'test -O . && test "$(/usr/bin/stat -c %a .)" = 700',
+            *(file_check(name, mode) for name, mode in modes.items()),
+        ])
+        actual = self.tools_command(inspect, clean, shlex.join(["/usr/bin/sha256sum", "--", *modes]))
+        require(actual.startswith((checksums(ORIGINAL), checksums(CURRENT))),
                 "remote builder files differ from the trusted copies")
-        require(check["stdout"] == expected + f"{launcher_sha256}  run-weekly-builder\n",
-                "remote launcher SHA-256 differs from the controller pin")
+        require(actual.startswith((original, current)), "remote launcher SHA-256 differs from the controller pin")
+        expected = current if actual.startswith(current) else original
+        require(actual == expected + hashlib.sha256(expected.encode()).hexdigest() + "  SHA256SUMS\n",
+                "remote SHA256SUMS differs from the approved manifest")
+        if expected == current:
+            self.tools_command(inspect, clean, verify_manifest(current))
+            return
+
+        self.tools_command(inspect, verify_manifest(original), f"/usr/bin/mkdir -m 700 {stage}")
+        with tempfile.TemporaryDirectory(prefix=".weekly-upload-") as directory:
+            for name in UPDATES:
+                path = Path(directory) / name
+                size = path.write_bytes(reviewed_bytes(name))
+                result = self.call("files", "put", self.box, str(path), f"{TOOLS}/{stage}/{name}")
+                require(type(result.get("bytes")) is int and result["bytes"] == size, f"incomplete Boat upload of {name}")
+
+        self.tools_command(
+            inspect, f"test -d {stage} && test ! -L {stage} && test -O {stage}",
+            f'test "$(/usr/bin/stat -c %a {stage})" = 700',
+            f'test "$(/usr/bin/stat -c %d {stage})" = "$(/usr/bin/stat -c %d .)"',
+            f'entries=$(/usr/bin/find {stage} -mindepth 1 -maxdepth 1 -printf x)', 'test "$entries" = xx',
+            *(file_check(f"{stage}/{name}", "644") for name in UPDATES),
+            *(f'test "$(/usr/bin/sha256sum {stage}/{name})" = "{digest}  {stage}/{name}"'
+              for name, digest in UPDATES.items()),
+            "set -C", "umask 077", f"printf %s {shlex.quote(current)} > {stage}/SHA256SUMS",
+            *(f"/usr/bin/chmod 600 {stage}/{name}" for name in UPDATES),
+            f"/usr/bin/chmod 644 {stage}/SHA256SUMS",
+            file_check(f"{stage}/SHA256SUMS", "644"),
+            f"printf %s {shlex.quote(current)} | /usr/bin/cmp - {stage}/SHA256SUMS",
+            inspect, verify_manifest(original),
+            *(f"/usr/bin/mv -T {stage}/{name} {name}" for name in (*UPDATES, "SHA256SUMS")),
+            f"/usr/bin/rmdir {stage}", inspect, clean, verify_manifest(current),
+        )
+        print("Verified weekly builder and lane staged on disposable Boat clone", flush=True)
+
+    def build(self, pins, launcher_sha256):
+        self.stage_tools(launcher_sha256)
         args = [s for k, v in pins.items() for s in ("--" + k.replace("_", "-"), v)]
         launch = shlex.join(["timeout", "--kill-after=15", "2700", f"{TOOLS}/run-weekly-builder",
                              *args, "--output", REMOTE])
@@ -385,10 +483,14 @@ def main(argv=None):
         signal.signal(signum, interrupt)
     try:
         boat = Boat()
-        hashes = {name: builder.sha256_file(HERE / name) for name in builder.BUILDER_FILES}
+        try:
+            for name in builder.BUILDER_FILES:
+                reviewed_bytes(name)
+        except (OSError, ValueError):
+            raise Failure("local builder files differ from the reviewed copies") from None
         with boat.clone(args.snapshot_id):
-            command = boat.build(pins, hashes, args.launcher_sha256)
-            status = build_output(boat, out, pins, hashes, command)
+            command = boat.build(pins, args.launcher_sha256)
+            status = build_output(boat, out, pins, CURRENT, command)
         if status == "candidate":
             (out / "boat-receipt.json").replace(out / "receipt.json")
         (out / "boat-result.json").replace(out / "result.json")

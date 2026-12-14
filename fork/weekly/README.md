@@ -108,9 +108,12 @@ The adapter checks that the personal account's named snapshot
 creating one private, default-size clone. The approved snapshot supplies
 `/home/user/cliproxyapi-builder/run-weekly-builder`, Docker and the isolated
 test network described above. Keep `build_candidate.py` and its four
-supporting files beside the launcher. Before execution, the controller
-checks those five files against its copies and the launcher against the
-separately approved digest. Boat accepts the saved name for cloning,
+supporting files beside the launcher. The adapter verifies the launcher
+against the separately approved digest and accepts only two complete
+[reviewed file sets](RUNBOOK.md#installing-the-weekly-tools). An original
+clone receives only the updated builder and lane script. The adapter
+checks the installed files and manifest before starting the launcher.
+Boat accepts the saved name for cloning,
 rejects the UUID as a clone source, and omits the source UUID from clone
 information. These checks rely on Boat and the account owner controlling
 the template throughout creation. They cannot attest to an immutable clone

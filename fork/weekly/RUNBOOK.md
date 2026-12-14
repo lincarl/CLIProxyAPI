@@ -226,19 +226,25 @@ Use the [weekly selection](README.md#weekly-go-tests) for Codex, Claude and
 their shared paths. Ignore unrelated provider-only findings unless the user
 requests them. The 21 routing checks and separate reminder checks still apply.
 
-Install the reviewed adapter and matching five builder files together on
-the controller. The previous snapshot contains an older builder and
-`lane.sh`. The adapter rejects mismatched files, and replacing only the
-scripts fails the launcher's checksum check.
+Install the reviewed `boat_candidate.py` and its five matching files together
+on the controller. Keep the approved snapshot, launcher digest and schedule
+unchanged. Retain the previous controller set for rollback. Never edit or
+replace the saved template for this update.
 
-Prepare a clean replacement builder template with the same five files and
-unchanged launcher. Generate `SHA256SUMS` from the reviewed bytes in order
-(`build_candidate.py`, `lane.sh`, `lane.Dockerfile`, `runtime.Dockerfile`,
-`netcheck.py`, `run-weekly-builder`). Verify the launcher pin and run
-`sha256sum --check SHA256SUMS` in a fresh private clone. Test both lanes
-before approving the replacement snapshot ID. For a manual build, the same
-verified set can be installed together in a fresh disposable clone after
-checking its original files and manifest. Keep the saved template untouched.
+For each fresh private clone, the adapter accepts exactly the original set
+from `14fafbe76bfe8178f91c13e4a28894f9212df1b2` or the current set, including
+the pinned launcher and matching `SHA256SUMS`. It checks ownership, modes,
+links and hashes. The current set needs no upload. For the original set,
+only `build_candidate.py` and `lane.sh` go into a new private staging
+directory. The adapter generates the manifest from reviewed pins, rechecks
+the originals and renames each file into place, with the manifest last.
+It verifies the installed set and runs `sha256sum --check SHA256SUMS`
+before the unchanged launcher repeats that check.
+
+Mixed, incomplete or unexpected files stop the build. Discard the clone
+and investigate. Never resume a partial swap or derive pins from the clone.
+When changing the weekly selection, review the new file hashes and update
+`UPDATES` in the adapter together with the scripts. Keep `ORIGINAL` fixed.
 
 ### The next official release
 
@@ -292,6 +298,9 @@ check its reason and that log. The adapter's input, output and cleanup
 rules are in [Build on Boat](README.md#build-on-boat).
 
 ### Tests
+
+The adapter tests read the two original files from the pinned operations
+commit above using local Git. The scheduled adapter needs no Git checkout.
 
 ```sh
 python3 -I -B fork/weekly/test_build_candidate.py
