@@ -129,8 +129,14 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+sys.path.insert(0, str(HERE))
+
+
 class BoatTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, go_log=None):
+        if go_log is None:
+            from test_build_candidate import passing_go_log
+            go_log = passing_go_log
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
@@ -144,7 +150,7 @@ class BoatTest(unittest.TestCase):
         for lane in ("stock", "patched"):
             folder = self.fixture / lane
             folder.mkdir(parents=True)
-            (folder / "go-test.log").write_text(f"{lane} full log\n")
+            (folder / "go-test.log").write_text(go_log(lane))
             (folder / "go-test.exit").write_text("0\n")
         binary = self.fixture / "patched/checked/tested/CLIProxyAPI"
         binary.parent.mkdir(parents=True)
@@ -220,64 +226,31 @@ sys.exit(int((home/"code").read_text()))
         self.result.update(status="stock-passes", exit_code=10, stage="stock", details={})
         self.assertEqual(self.invoke(code=10).returncode, 10)
         self.assertEqual((self.output/"result.json").read_bytes(), (self.fixture/"result.json").read_bytes())
-        self.assertEqual((self.output/"stock/go-test.log").read_bytes(), b"stock full log\n")
+        self.assertEqual((self.output/"stock/go-test.log").read_bytes(), (self.fixture/"stock/go-test.log").read_bytes())
         self.assertFalse(any(REMOTE+"/receipt.json" in cmd for cmd in self.calls))
         self.assertTrue((self.home / "deleted").exists())
 
-    def lane_repeat(self, lane="stock", log="tunnel-flake.jsonl",
-                    flake="TestServerWebsocketTunnel_EndToEndAndTenantIsolation"):
-        folder = self.fixture / lane
-        shutil.copyfile(HERE / "testdata" / log, folder / "go-test.log")
-        (folder / "go-test.exit").write_text("1\n")
-        (folder / "go-test-retry.exit").write_text("0\n")
-        (folder / "go-test-retry.log").write_text('{"Action":"pass","Package":"example"}\n')
-        evidence = self.receipt["lanes"][lane]["go_test"]
-        evidence.update(exit=1, known_flakes=[flake], log_sha256=digest(folder / "go-test.log"),
-                        repeat={"exit": 0, "log_sha256": digest(folder / "go-test-retry.log")})
-        evidence["network"].append(dict(evidence["network"][0]))
-        return evidence
-
-    def test_candidate_keeps_both_attempts_of_an_approved_repeat(self):
-        self.lane_repeat()
-        proc = self.invoke()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        for file in ("go-test.exit", "go-test.log", "go-test-retry.exit", "go-test-retry.log"):
-            self.assertEqual((self.output / "stock" / file).read_bytes(), (self.fixture / "stock" / file).read_bytes())
-        self.assertEqual(json.loads((self.output / "receipt.json").read_text()), self.receipt)
-
-    def test_repeat_requires_known_failure_two_isolated_runs_and_matching_files(self):
-        for field in ("unknown-flake", "missing-flake", "repeat-exit", "second-probe",
-                      "go-test.exit", "go-test-retry.exit", "go-test.log", "go-test-retry.log"):
-            with self.subTest(field=field):
-                self.setUp()
-                evidence = self.lane_repeat()
-                if field == "unknown-flake":
-                    evidence["known_flakes"] = ["TestUnreviewed"]
-                elif field == "missing-flake":
-                    evidence["known_flakes"] = []
-                elif field == "repeat-exit":
-                    evidence["repeat"]["exit"] = 1
-                elif field == "second-probe":
-                    evidence["network"][1]["isolated"] = False
-                else:
-                    (self.fixture / "stock" / field).write_text("mismatch")
-                reason = "approved repeat" if field in ("unknown-flake", "missing-flake", "repeat-exit") else (
-                    "isolated stock" if field == "second-probe" else field)
-                self.refused("normal", reason=reason)
-
-    def test_aistudio_repeat_is_refused_outside_approved_lane_or_commit(self):
-        flake = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end"
-        for lane in ("patched", "stock"):
+    def test_candidate_refuses_even_a_previously_approved_repeat(self):
+        for lane in ("stock", "patched"):
             with self.subTest(lane=lane):
                 self.setUp()
-                if lane == "patched":
-                    approved_commit = "8aaf875c8dddf577d47f57b01206bdffa255ddbb"
-                    self.receipt["candidate"]["commit"] = approved_commit
-                    archive = f"cliproxyapi-v1.1.0-soonest-reset-{approved_commit[:12]}.tar.gz"
-                    (self.fixture / ARCHIVE).rename(self.fixture / archive)
-                    self.receipt["archive"]["file"] = archive
-                self.lane_repeat(lane, "aistudio-flake.jsonl", flake)
-                self.refused("normal", reason=f"receipt lacks a passing approved repeat for {lane}")
+                folder = self.fixture / lane
+                shutil.copyfile(HERE / "testdata/tunnel-flake.jsonl", folder / "go-test.log")
+                (folder / "go-test.exit").write_text("1\n")
+                (folder / "go-test-retry.exit").write_text("0\n")
+                (folder / "go-test-retry.log").write_text('{"Action":"pass","Package":"example"}\n')
+                evidence = self.receipt["lanes"][lane]["go_test"]
+                evidence.update(exit=1, known_flakes=["TestServerWebsocketTunnel_EndToEndAndTenantIsolation"],
+                                log_sha256=digest(folder / "go-test.log"),
+                                repeat={"exit": 0, "log_sha256": digest(folder / "go-test-retry.log")})
+                evidence["network"].append(dict(evidence["network"][0]))
+                self.refused("normal", reason=f"{lane} Go test")
+
+    def test_rejects_empty_log_even_if_its_hash_matches(self):
+        path = self.fixture / "patched/go-test.log"
+        path.write_bytes(b"")
+        self.receipt["lanes"]["patched"]["go_test"]["log_sha256"] = digest(path)
+        self.refused("normal", reason="incomplete go test evidence")
 
     def test_invalid_cli_pins_never_start_boat(self):
         for values in (dict(snapshot_id="not-a-uuid"), dict(tag="v1/../bad"), dict(patch_tip="abc"),
@@ -350,7 +323,7 @@ sys.exit(int((home/"code").read_text()))
                     self.receipt["binary"]["sha256"] = "0"*64
                 else:
                     self.receipt["archive"]["sha256"] = "0"*64
-                reasons = {"builder": "different builder", "stock-exit": "approved repeat", "patched-network": "isolated patched",
+                reasons = {"builder": "different builder", "stock-exit": "stock Go test", "patched-network": "isolated patched",
                            "wrong-log": "go-test.log differs", "wrong-binary": "CLIProxyAPI differs", "wrong-archive": ".tar.gz differs"}
                 self.refused("normal", reason=reasons[key])
 

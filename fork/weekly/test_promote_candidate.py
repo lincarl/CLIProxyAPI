@@ -184,7 +184,8 @@ class PromoteTest(unittest.TestCase):
         docker_bin = os.path.join(cls.root, "bin")
         os.makedirs(docker_bin)
         write(os.path.join(docker_bin, "docker"), tbc.FAKE_DOCKER, 0o755)
-        write(os.path.join(docker_bin, "scenario.json"), json.dumps({"stock": tbc.STOCK, "patched": tbc.PATCHED}))
+        scenario = tbc.with_go_logs({"stock": tbc.STOCK, "patched": tbc.PATCHED})
+        write(os.path.join(docker_bin, "scenario.json"), json.dumps(scenario))
         cls.built = os.path.join(cls.root, "built")
         os.mkdir(cls.built)
         os.chmod(cls.built, 0o700)
@@ -196,7 +197,6 @@ class PromoteTest(unittest.TestCase):
                 mock.patch.object(bc, "LOCK_DIR", os.path.join(cls.root, "lock")), \
                 mock.patch.object(bc, "SAFE_PATH", docker_bin + os.pathsep + bc.SAFE_PATH), \
                 mock.patch.object(bc, "UPSTREAM_DOCKERFILE_SHA256", hashlib.sha256(tbc.DOCKERFILE).hexdigest()), \
-                mock.patch.object(bc, "KNOWN_FLAKES", ()), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = bc.main(argv)
         if code != 0:

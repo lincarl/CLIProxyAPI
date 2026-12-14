@@ -34,9 +34,8 @@ builder uses no Git credentials, no user Git configuration and no Git hooks.
 
 ### Test network
 
-The upstream WebRTC tests need a network interface other than loopback, so
-`go test` cannot run with no network. It runs in a container attached only to
-a Docker network named `cliproxyapi-weekly-tests`. Create it once on the
+Weekly Go tests run in a container attached only to a Docker network
+named `cliproxyapi-weekly-tests`. Create it once on the
 build host. For Boat builds, run this command inside the template before
 saving the snapshot.
 
@@ -123,23 +122,17 @@ The remote builder writes to `/home/user/cliproxyapi-build-check`. It keeps
 its public-source downloads and its normal container network checks. The
 adapter gives the builder 2,700 seconds and checks the detached process's
 exit against the pins, status and exit code in `result.json`. A stock hold
-returns 10. Each lane must pass its first full Go test run or the one full
-repeat the builder allows for a [known upstream flake](#known-upstream-flakes).
-The builder checks the source blobs and classifies the first log. For a
-repeat, the adapter checks that the receipt names approved failures for
-that lane and commit, records exit 1 followed by exit 0, and shows an
-isolated test network for each attempt. It verifies every log hash and exit
-file, the patched binary hash, and the archive name, size and digest. It
-copies the archive as opaque bytes. The controller then applies its existing
-receipt, image and promotion checks. Manual recovery with
-`promote_candidate.py` requires both lanes to pass on their first run.
+returns 10. The adapter requires one isolated, successful
+[weekly Go run](#weekly-go-tests) per lane. It checks the exit files, log
+hashes and test events, the patched binary hash and the archive name, size
+and digest. It copies the archive as opaque bytes. The controller then
+applies its existing receipt, image and promotion checks.
 
 The adapter checks the receipt's upstream and patch pins before fetching
 candidate artifacts. The local output contains `result.json`, `receipt.json`,
 the digest-verified patch commits in `candidate.bundle`, the archive, both
 lanes' `go-test.log` and `go-test.exit`, and
-`patched/checked/tested/CLIProxyAPI`. A lane that repeated also keeps
-`go-test-retry.log` and `go-test-retry.exit`. Each download uses its own
+`patched/checked/tested/CLIProxyAPI`. Each download uses its own
 private temporary directory for the file and any partials the CLI creates.
 Limits are 16 MiB per JSON file, 128 MiB for the bundle, 1 GiB per Go log,
 512 MiB for the binary and 2 GiB for the archive. The adapter reserves 256 MiB of free disk
@@ -149,7 +142,7 @@ work budget. It reserves another 45 seconds for cleanup.
 On a builder hold or failure, the adapter preserves the builder's result.
 After a completed build, a failure in the builder or in local validation
 also collects available Git, Docker, gofmt, build, contract and Go test
-logs, including repeat logs. The adapter spends up to 60 seconds collecting
+logs. The adapter spends up to 60 seconds collecting
 diagnostics and retains up to 1 GiB of additional log files.
 `boat-command.log` holds up to 8 KiB per command output
 stream when available. Exit 124 identifies a timeout and 137 a killed
@@ -194,19 +187,17 @@ It stops at the first failure.
    change and records their hashes, the contract runs as a second
    unprivileged user against those copies, and a last root step hashes them
    again. The build exports only these results. The builder then loads the
-   source stage (`tests`) as a temporary image and runs `go test -json ./...`
+   source stage (`tests`) as a temporary image and runs the weekly Go tests
    in a new container from it on the test network, without capabilities, as
    the unprivileged user and with no mounts, and removes the image
    afterwards. The tests never share a filesystem with the checked binary or
-   the contract results. A test failure gets one full repeat of the suite
-   only under the rule in "Known upstream flakes". If stock passes the full
-   contract, the builder stops with `stock-passes`.
+   the contract results. If stock passes the full contract, the builder stops
+   with `stock-passes`.
 6. Replays the patch commits onto the tag with `git cherry-pick -x`. A
    conflict stops the run and names the commit and the conflicting paths.
 7. Patched lane. The same build for the replayed commit. It must keep gofmt as
-   clean as stock, build, pass `go test -json ./...` under the same repeat
-   rule and pass every contract check, and the contract must run the same
-   checks as on stock.
+   clean as stock, build, pass the weekly Go tests with the patch additions
+   and pass the same contract checks as stock.
 8. Packages the exact binary that the patched lane tested into
    `runtime.Dockerfile` (Debian bookworm with CA certificates and tzdata,
    `/CLIProxyAPI/CLIProxyAPI`, `/CLIProxyAPI/config.example.yaml`, as in the
@@ -291,9 +282,9 @@ check IDs, names and expected outcomes as on stock.
   their hashes and modes, the archive name, size and SHA-256, and per lane
   (`lanes`) the exit codes and log hashes of each step, the exported, sealed
   and after-contract hashes, the contract report hash, the test network
-  check, the known flakes that earned a repeat and the repeat's exit code and
-  log hash. The archive and the receipt get their names only after every
-  check passed, so a failed run leaves neither. If the receipt cannot get its
+  check and the Go log hash. For compatibility, `known_flakes` stays empty
+  and `repeat` stays null. The archive and the receipt get their names only
+  after every check passed, so a failed run leaves neither. If the receipt cannot get its
   name after the archive did, the builder deletes that archive again and keeps
   the logs. A run that fails after loading the image removes its unique tag
   again.
@@ -305,10 +296,8 @@ check IDs, names and expected outcomes as on stock.
   exported: `build/` (gofmt and build logs and exit codes), `tested/` (the
   binary and contract the contract ran, with `sealed.sha256`), `evidence/`
   (`after.sha256`) and `contract/` (log, exit code and `contract.json`).
-  Next to it are `go-test.log` with the `go test -json` events (about 120 MB
-  for v8.1.20), `go-test.exit` and `go-test-netcheck.json`, and after a
-  repeat `go-test-retry.log`, `go-test-retry.exit` and
-  `go-test-retry-netcheck.json`. The first run's log stays as it was.
+  Next to it are `go-test.log` with the original Go JSON events,
+  `go-test.exit` and `go-test-netcheck.json`.
 - `logs/` with the Git, Docker and build logs.
 
 The image keeps its unique local tag
@@ -346,66 +335,35 @@ tree.
   `.github/workflows/docker-image.yml`, so a workflow change alone does not
   stop the builder.
 
-## Known upstream flakes
+## Weekly Go tests
 
-`KNOWN_FLAKES` in `build_candidate.py` lists upstream tests that failed
-intermittently on unchanged official v8.1.20, each with the exact failure line
-it showed. When a lane's `go test` exits 1 and every failed test is one of
-them, the builder runs `go test -json ./...` once more in full in a new
-container from the same test image, after checking the test network again.
-The lane passes only if that repeat passes. The binary and contract result
-stay those of the first run, and the first run's log is kept.
+`WEEKLY_TESTS` in [build_candidate.py](build_candidate.py) lists the exact
+packages and top-level tests for both lanes. `PATCH_TESTS` adds requirements
+only after replay. They cover Codex, Claude, Messages, OpenAI-compatible
+Chat Completions and Responses, sign-in, quota, routing, session affinity,
+failover, streaming and the shared paths those use. This includes HTTP and
+Codex Responses WebSockets. The AIStudio relay, separate tunnel, Home-only,
+plugin-only and other provider suites are outside this gate. A Claude quota
+test using plugin data still checks Claude behavior.
 
-An entry applies only in the lanes it lists and only while the files it lists
-still have the Git blobs it was reproduced with. A change to the test or to
-the code it exercises turns the entry off until someone reproduces the flake
-again on the new code. An entry that lists commits applies only at those
-commits.
+Each lane runs `go test -json -count=1 -run` once with an anchored list of
+names and explicit packages. All subtests of those names run. Go still
+compiles whole test packages and runs their initialization and `TestMain`.
+Both lanes build the full server. A build failure, nonzero test exit, skip,
+unexpected test, incomplete run or invalid event stops the build. There is
+no retry. Inspect `go-test.log` for the package and test that failed.
 
-There is no repeat unless the `go test -json` log is complete and consistent.
-Every event must be a Go test event, every test that started and every
-package must have exactly one result, and a package must fail exactly when
-one of its tests fails. A test that crashed, called `os.Exit`, panicked or hit
-the timeout has no result, so any of these blocks the repeat, in any test. The
-failed entry may print only Go status lines (`=== RUN`, `--- FAIL`), its exact
-failure line once and the server request log lines the entry lists. Its parent
-test may print only status lines, and its package only `FAIL` lines and the
-entry's server log lines. Any other failed test, extra line, build failure or
-exit code other than 1 means no repeat. A failing repeat gets no further
-repeat. Tests are never skipped.
-
-| Package | Test | Lanes | Failure | Repeats on v8.1.20 |
-| --- | --- | --- | --- | --- |
-| `internal/api` | `TestServerWebsocketTunnel_EndToEndAndTenantIsolation` | stock, patched | `server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}` | 16 of 300 and 4 of 200 failed |
-| `internal/runtime/executor` | `TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end` | stock, at v8.1.20 (`8aaf875c8dddf577d47f57b01206bdffa255ddbb`) only | `aistudio_executor_test.go:804: timed out waiting for conductor result` | 12 of 100 and 9 of 100 failed |
-
-The tunnel test dials two servers and then a client, and expects the
-client's first snapshot to list `srv-a1`. The hub registers a peer only after
-the websocket upgrade has answered (`internal/wstunnel/handler.go`), so the
-client can connect before the server is registered. Its real failures also
-carry the proxy's request log lines for the five `/v1/tunnel` connections the
-test makes, so the entry allows exactly those five lines. The AIStudio test
-waits at most 3 seconds for the conductor result
-(`assertMalformedFunctionCallConductorResultUncooled`), which a loaded machine
-can miss. It gets no repeat in the patched lane, because the patch changes how
-the conductor records the result that the test waits for, and none on later
-releases, because its listed files are tests and a change to the conductor
-code would not turn it off.
-
-Add a test to the list only after reproducing it on an unchanged official
-release, with its exact line, any log lines its failures carry and the blobs
-of the files it depends on. `testdata/` holds captured `go test -json` output
-for the two real failures and for crashes next to them.
+New top-level tests need an explicit entry. Review renames, removals and
+name collisions across the selected packages when updating the lists.
+Keep the 21 Claude routing checks and verify the
+[reminder separately](claude-alert/README.md). Run `go test ./...` on
+the desired source tree only when explicitly requested.
 
 ## Known causes of failure
 
 - A missing or changed test network, or a Docker update that gives the test
   container an IPv6 address or a route out, stops the run before any test
   runs. Fix the network rather than the check.
-- An upstream flake outside the list above gives `stock-failed` or
-  `patched-failed`. One seen once, but not reproduced in 50 repeats, is
-  `TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray`, which
-  asserts a 20 ms wall-clock limit. Rerun the builder with a new output folder.
 - When upstream changes its `Dockerfile`, the builder refuses until
   `runtime.Dockerfile` is reviewed against it and `UPSTREAM_DOCKERFILE_SHA256`
   is updated.

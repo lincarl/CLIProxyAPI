@@ -165,9 +165,11 @@ class AdapterTest(unittest.TestCase):
     def example(self):
         case = boat_test.BoatTest()
         self.addCleanup(case.doCleanups)
-        with mock.patch.object(boat_test, "HERE", HERE.parent):
-            case.setUp()
+        with mock.patch.object(boat_test, "HERE", tools):
+            case.setUp(go_log=lambda lane: f"{lane} full log\n")
         remote = case.home / "sandbox/cliproxyapi-builder"
+        (remote / "build_candidate.py").write_bytes(subprocess.check_output(
+            ["git", "show", f"{materialize.BASE}:fork/weekly/build_candidate.py"], cwd=HERE))
         remote.chmod(0o700)
         for name in boat_test.FILES:
             (remote / name).chmod(0o600)

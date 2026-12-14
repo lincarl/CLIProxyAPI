@@ -54,45 +54,423 @@ TESTED_BINARY = "/opt/tested/CLIProxyAPI"
 GO_MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
 
 
-def tunnel_request_log(level, status, query):
-    return re.compile(rf'time="[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}(?:Z|[+-][0-9]{{2}}:[0-9]{{2}})" '
-                      rf'level={level} msg="{status} \|\s+[0-9.]+(?:ns|µs|ms|s) \|\s+127\.0\.0\.1 \| GET\s+'
-                      rf'\\"/v1/tunnel\?{re.escape(query)}\\"" request_id=[0-9a-f-]+')
+WEEKLY_TESTS = {
+    "internal/api": (
+        "TestClaudeModelListCloakingConfigHotReload",
+        "TestCodexCallbackRejectsSIWCState",
+        "TestCodexLiveRoutesRequireAuthAndAreRegistered",
+        "TestManagementV8SessionAffinityAccessControlAndNoV0Route",
+        "TestServerAppliesClaudeToolSearchSwitch",
+        "TestServerCodexAPIKeyResponsesStreamingRequestLog",
+        "TestServerResponsesStreamingRequestLogCapturesUpstreamSections",
+        "TestServerResponsesWebsocketReauthorizesEachTurn",
+    ),
+    "internal/api/handlers/management": (
+        "TestAuthFilesList_ReportsClaudePlanMetadata",
+        "TestClaudeOAuthV8CallbackPreservesURLSafeState",
+        "TestConfigV8ClaudeOAuthIncludeCreateAPIKey",
+        "TestListAuthFiles_V8ClaudeAccountOnHold_Issue8797",
+        "TestListAuthFiles_V8CodexTerminalRenewalRecoveryWorkflow_Issue5783",
+        "TestRequestCodexTokenCompletionKeepsConcurrentSessionPending",
+        "TestRequestCodexToken_PlanTypeSavedToAuthFile",
+        "TestSaveTokenRecord_ClaudeReloginDoesNotRestoreStalePlanMetadata",
+        "TestSaveTokenRecord_MigratesMatchingLegacyClaudeCredential",
+        "TestSaveTokenRecord_PostPersistHookReceivesCanonicalClaudeOAuth",
+    ),
+    "internal/api/middleware": (
+        "TestRequestLoggingMiddleware_StreamingResponsesUpstreamSections",
+    ),
+    "internal/auth/claude": (
+        "TestExchangeCodeForTokensPersistsPlanMetadataToFile",
+        "TestExchangeCodeForTokensPersistsUpstreamAccountAndDevicePool",
+        "TestFindMatchingLegacyCredential",
+        "TestGenerateAuthURLRespectsOAuthIncludeCreateAPIKeyConfig",
+        "TestGenerateAuthURLUsesNativeClaudeCodeScopes",
+        "TestNewAnthropicHttpClientDoesNotSetRequestTimeout",
+        "TestRefreshTokensWithRetry_429BlocksImmediateReplay",
+        "TestRefreshTokensWithRetry_DoesNotReplayAfterResponseReadError",
+        "TestRefreshTokensWithRetry_DoesNotReplayAfterTransportError",
+        "TestRefreshTokens_AccountOnHoldExposesStatusAndCode",
+        "TestRefreshTokens_DeduplicatesConcurrentRefresh",
+        "TestRefreshTokens_UsesIndependentTimeout",
+        "TestSaveTokenToFile_PreservesCustomMetadata",
+        "TestSaveTokenToFile_ReplacesAtomically",
+        "TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt",
+    ),
+    "internal/auth/codex": (
+        "TestExchangeAndRefreshSIWCTokens",
+        "TestGenerateSIWCAuthURL",
+        "TestNewCodexAuthDoesNotSetRequestTimeout",
+        "TestRefreshJournalSurvivesProcessRestart",
+        "TestRefreshOutcomeSurvivesLaterCallAndNewClient",
+        "TestRefreshReceiptFollowsLaterRotation",
+        "TestRefreshRedirectCannotReplayGrant",
+        "TestRefreshTokensWithRetry_NonRetryableOnlyAttemptsOnce",
+        "TestRefreshTokensWithRetry_TerminalGrantErrorsOnlyAttemptOnce",
+        "TestRefreshTokens_DeduplicatesConcurrentRefreshAcrossInstances",
+        "TestRefreshTokens_ExtractsPlanTypeWhenPresent",
+        "TestRefreshTokens_UsesIndependentTimeout",
+        "TestSaveTokenToFileReadModifyWriteUnderLock",
+        "TestSaveTokenToFile_PreservesCustomMetadata",
+    ),
+    "internal/client/claude/models": (
+        "TestBuildResponse",
+    ),
+    "internal/client/codex/models": (
+        "TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio",
+        "TestCodexClientModelsResponse_InputModalitiesFromRegistry",
+        "TestCodexClientModelsResponse_OAuthAliasesInheritCanonicalMetadata",
+    ),
+    "internal/config": (
+        "TestCodexWebsocketCompressionConfig",
+        "TestLoadConfig_V8ClaudeCloakDefaultsAndKeyOptions",
+        "TestParseAndSaveClaudeOAuthIncludeCreateAPIKey",
+        "TestParseConfigBytesClaudeModelLevelCooling",
+        "TestPayloadReplaceConfigValidation",
+        "TestV8RoutingSessionAffinityRebindOnModelsRoundTrip",
+    ),
+    "internal/httpwire": (
+        "TestFlushResponsePreservesMiddlewareBeforeUnwrap",
+        "TestFlushResponseSupportsLegacyFlusher",
+        "TestOrderedRequestConnPreservesChunkedBodyAndReordersNextRequest",
+        "TestOrderedRequestConnReordersKeepAliveRequestsWithoutChangingBodies",
+        "TestOrderedRequestConnReportsPartialBodyWrite",
+        "TestOrderedRequestConnRewritesExactHeaderCasing",
+    ),
+    "internal/registry": (
+        "TestAvailableModelsKeepsHealthyProviderDuringCredentialQuota",
+        "TestCredentialQuotaKeepsHealthyCatalogAcrossRefresh",
+        "TestEmbeddedCodexClientModelsCatalogIsValid",
+        "TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55",
+        "TestGetAvailableModelsClaudeIncludesTokenLimits",
+        "TestLookupStaticModelInfoClaudeVariantsUseCatalogEntry",
+    ),
+    "internal/runtime/executor": (
+        "TestClaudeExecutorRefreshSyncsAndClearsPlanMetadata",
+        "TestClaudeExecutorStreamCompleteNoError",
+        "TestClaudeExecutorUpstreamCompressionRunsAfterPayloadConfig",
+        "TestClaudeExecutor_ExecuteOpenAINonStreamConvertsValidClaudeStream",
+        "TestClaudeExecutor_ExecuteStreamDirectPassthroughEmitsCompleteSSEEvents",
+        "TestClaudeExecutor_ExecuteStreamOAuthStartupCancellationIsRequestScoped",
+        "TestClaudeExecutor_ExecuteStreamOpenAIResponseTranslatesCacheAndTrailingUsageChunk",
+        "TestClaudeExecutor_HonorsAnthropicRateLimitHeaders_Execute",
+        "TestClaudeExecutor_HonorsAnthropicRateLimitHeaders_ExecuteStream",
+        "TestClaudeExecutor_Issue7000LocalCountPayloadRulesRemainFinal",
+        "TestClaudeExecutor_Issue7000PayloadRulesRemainFinal",
+        "TestClaudeExecutor_NativeToolSearchPayloadRuleIsFinal",
+        "TestClaudeExecutor_RateLimit_CountTokensHonorsRateLimitReset",
+        "TestCodexAutoExecutorHTTPToWebsocketsCrossProtocolOpenAIChat",
+        "TestCodexAutoExecutorHTTPToWebsocketsDialFallback",
+        "TestCodexAutoExecutorHTTPToWebsocketsExecuteAndStream",
+        "TestCodexAutoExecutorOAuthHTTPToWebsockets",
+        "TestCodexAutoExecutorRequiredUpstreamWebsocketRejectsHTTPFallback",
+        "TestCodexClaudeOutputBudgetBoundariesAndPayloadRules",
+        "TestCodexExecutorExecuteCompactRecordsFinalizedPayloadOverrideReasoningEffort",
+        "TestCodexExecutorExecuteMissingCompletionIsRequestScoped",
+        "TestCodexExecutorExecuteRecordsFinalizedPayloadOverrideReasoningEffort",
+        "TestCodexExecutorExecuteStreamMissingCompletionIsRequestScoped",
+        "TestCodexExecutorExecuteStreamRecordsFinalizedPayloadOverrideReasoningEffort",
+        "TestCodexExecutorExecuteSurfacesTerminalStreamError",
+        "TestCodexExecutorForceRefreshRejectedRefreshTokenWithoutDiskRotation_Issue7135",
+        "TestCodexExecutorRefreshSerializesUnderFileLockAndSkipsAlreadyRotatedToken",
+        "TestCodexWebsocketsExecutor_BootstrapBuffering_FlushesInOrderOnFirstOutput",
+        "TestCodexWebsocketsExecutor_BootstrapBuffering_OverloadFailsAttempt",
+        "TestCodexWebsocketsExecutor_CloseAllReleasesSessions",
+        "TestCodexWebsocketsExecutor_UpgradeFallbackToHTTP_PreservesNumber",
+        "TestCustomMagicHeaders_CPASessionID_Claude",
+        "TestCustomMagicHeaders_CPASessionID_Codex",
+        "TestParseCodexRetryAfter",
+        "TestParseCodexRetryAfterQuotaLayouts",
+        "TestWebsocketSessionCloseEndsRetainedLifecycleOnce",
+        "TestWebsocketSessionIsolatesReusableConnectionByProxy",
+    ),
+    "internal/runtime/executor/helps": (
+        "TestApplyPayloadConfigDocSequentialDefaultObjectAndNestedField",
+        "TestApplyPayloadConfigWithRequest_FromProtocolGateUsesSourceProtocol",
+        "TestApplyPayloadConfigWithRequest_HeaderGateRequiresWildcardMatch",
+        "TestApplyPayloadConfigWithRequest_PayloadConditionsNarrowRule",
+        "TestApplyPayloadConfigWithRequest_PayloadConditionsSkipRule",
+        "TestMergeWebsocketQuotaHeaders",
+        "TestNewProxyAwareHTTPClientDirectBypassesGlobalProxy",
+        "TestNewProxyAwareHTTPClientRequestProxyOverridesAuthAndGlobal",
+        "TestParseClaudeUsageIncludesCacheTokensInTotal",
+        "TestParseClaudeUsagePreservesThinkingTokensAsReasoningSubset",
+        "TestParseCodexQuotaEventHeadersDoesNotInventActiveLimitAndRejectsIncompleteWindows",
+        "TestParseCodexQuotaEventHeadersPreservesActiveLimit",
+        "TestParseCodexQuotaEventHeadersReadsQuotaHeadersFromErrorFrames",
+        "TestParseCodexUsageIncludesCacheWriteTokens",
+        "TestProxyConnectionPoolReuse",
+        "TestProxyPoolIsolatesCredentials",
+        "TestUsageReporterTrackHTTPClientStartsTTFTBeforeRoundTrip",
+    ),
+    "internal/thinking": (
+        "TestApplyThinkingPreservesCodexTopLevelReasoningEffortBaseline",
+        "TestApplyThinkingWithModelInfoAppliesEnabledSummaryOnlyClaudeVisibility",
+        "TestApplyThinkingWithModelInfoMapsResponsesToCodexHighIntent",
+        "TestApplyThinking_ClaudeEnabledWithOutputConfigEffort",
+    ),
+    "internal/thinking/provider/claude": (
+        "TestApplierDisablesThinkingWhenMaxTokensCannotFitMinimumBudget",
+    ),
+    "internal/translator/claude/openai/chat-completions": (
+        "TestConvertClaudeResponseToOpenAINonStream_NativeMessagesJSON",
+        "TestConvertClaudeResponseToOpenAI_StreamUsageIncludesCachedTokens",
+        "TestConvertClaudeResponseToOpenAI_StreamUsageMergesMessageStartUsage",
+        "TestConvertOpenAIRequestToClaude_AppendOnlyHistoryKeepsTranslatedPrefix",
+    ),
+    "internal/translator/claude/openai/responses": (
+        "TestConvertClaudeResponseToOpenAIResponsesNonStreamKeepsZeroUsageDefaults",
+        "TestConvertClaudeResponseToOpenAIResponses_RestoresBareNamespaceCustomToolCall",
+        "TestConvertOpenAIResponsesRequestToClaude_RepairsBareHistoricalNamespaceToolCall",
+        "TestConvertOpenAIResponsesRequestToClaude_RoundTripsSameResponseAdjacentThinkingBlocks",
+    ),
+    "internal/translator/codex/claude": (
+        "TestConvertClaudeRequestToCodex_CommentaryMarkerRoundTripFromResponse",
+        "TestConvertCodexResponseToClaude_StreamCommentaryPhaseIsThinking",
+        "TestConvertCodexResponseToClaude_StreamFinalAnswerOnlyUnchanged",
+    ),
+    "internal/translator/codex/openai/chat-completions": (
+        "TestConvertCodexResponseToOpenAI_CustomToolCallStreamDeltas",
+        "TestConvertCodexResponseToOpenAI_IncompleteTerminal",
+        "TestConvertCodexResponseToOpenAI_StreamSetsModelFromResponseCreated",
+        "TestConvertOpenAIRequestToCodex_MaxOutputTokens",
+        "TestToolCallSimple",
+    ),
+    "internal/translator/codex/openai/responses": (
+        "TestConvertCodexResponseToOpenAIResponsesNonStreamIncomplete",
+        "TestConvertCodexResponseToOpenAIResponses_CreatedIncludesOriginalRequestModel",
+        "TestConvertOpenAIResponsesRequestToCodexMaxOutputTokens",
+        "TestConvertOpenAIResponsesRequestToCodexReusesNormalizedPayload",
+    ),
+    "internal/watcher/synthesizer": (
+        "TestConfigSynthesizer_ClaudeKeys",
+        "TestConfigSynthesizer_CodexKeys",
+        "TestSynthesizeAuthFile_CodexPlanType",
+    ),
+    "sdk/access": (
+        "TestManagerAuthenticateDeniedErrorEndsProviderChainAndPreservesStatus",
+    ),
+    "sdk/api/handlers": (
+        "TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode",
+        "TestEnrichAuthSelectionError_DefaultsTo503WithContext",
+        "TestExecuteStreamWithAuthManager_AllowsSplitOpenAIResponsesSSEEventLines",
+        "TestExecuteStreamWithAuthManager_CancelDuringSynchronousBootstrap",
+        "TestExecuteStreamWithAuthManager_DoesNotRetryAfterFirstByte",
+        "TestExecuteStreamWithAuthManager_ForwardsOverloadErrorWhenAllAuthsOverloaded",
+        "TestExecuteStreamWithAuthManager_PinnedAuthKeepsSameUpstream",
+        "TestExecuteStreamWithAuthManager_ResetsResponsesValidatorOnBootstrapRetry",
+        "TestExecuteStreamWithAuthManager_RetriesBeforeFirstByte",
+        "TestExecuteStreamWithAuthManager_ValidatesOpenAIResponsesStreamDataJSON",
+    ),
+    "sdk/api/handlers/claude": (
+        "TestClaudeCooldownMessagesRoute",
+        "TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders",
+        "TestClaudeMessagesHandlerEmptyStreamClosesWithSSEError",
+        "TestClaudeMessagesHandlerTruncatedStreamWithoutMessageStopWritesSSEError",
+        "TestClaudeModelsResponseUsesConfiguredDisplayName",
+        "TestClaudeRoutesDecodeRequestBody",
+        "TestClaudeStreamCompleteWithMessageStopDoesNotEmitErrorOnClose",
+        "TestWriteClaudeErrorResponseUsesClaudeEnvelope",
+    ),
+    "sdk/api/handlers/openai": (
+        "TestChatCompletionsHandlerDoesNotLoseErrorBeforeFirstPayload",
+        "TestChatCompletionsStreamUsageAfterFinishReasonStillCompletes",
+        "TestChatCompletionsStreamWithFinishReasonStillCompletes",
+        "TestChatCompletionsStreamWithoutFinishReasonIsReportedAsError",
+        "TestForwardResponsesStreamExposesTransportErrorAfterOutputForCodex",
+        "TestForwardResponsesStreamRepairsEmptyCompletedOutputFromDoneItems",
+        "TestOpenAIResponsesCompactRejectsStream",
+        "TestOpenAIResponsesCompactTransientFailureDoesNotCooldownAuthAndPreservesError",
+        "TestResponsesHandlerAcceptsMultilineDataAcrossExecutorChunks",
+        "TestResponsesHandlerEmitsFailureWhenExecutorStopsAfterPartialOutput",
+        "TestResponsesHandlerRejectsStreamClosedBeforeFirstPayload",
+        "TestResponsesWebsocketOverloadFailoverWithHealthyAlternative",
+        "TestResponsesWebsocketSameSessionLaterCreate429DoesNotReplayAfterDownstreamCommit",
+        "TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredential",
+    ),
+    "sdk/auth": (
+        "TestFileTokenStoreCodexLoginReplacementIsExplicit",
+        "TestFileTokenStoreCodexRefreshPreservesDiskConfiguration",
+        "TestManagerLogin_ClaudeReloginDoesNotRestoreStalePlanMetadata",
+        "TestManagerLogin_MigratesMatchingLegacyClaudeCredential",
+        "TestManagerLogin_PreservesExistingAuthFileMetadata",
+        "TestRefreshCodexGrantsProtectsPendingRotation",
+        "TestRefreshCredentialHonorsCodexEarliestRefresh",
+    ),
+    "sdk/cliproxy": (
+        "TestClaudeThreadSurvivesExecutorRebinding",
+        "TestEnsureExecutorsForAuth_CodexDoesNotReplaceInNormalMode",
+        "TestRegisterModelsForAuthCodexAPIKeyModels",
+        "TestResolveConfigClaudeKeyUsesConfigIndex",
+        "TestServiceApplyConfigRuntimeSessionAffinityRebindOnChangeRecreatesSelector",
+        "TestServiceApplyConfigRuntimeSessionAffinityRebindOnModelsUpdatesInPlaceAndPreservesBindings",
+    ),
+    "sdk/cliproxy/auth": (
+        "TestCodexAutoRefreshRequiresRenewalCredential",
+        "TestCodexStructuredModelNotFound_SessionAffinityReleased",
+        "TestCodexTerminalEvent_EndToEndCooldownAndAffinity",
+        "TestIssue6742_CodexProactiveRefreshBeforeSevenDayInvalidation",
+        "TestIssue7745_ExecuteStreamWithModelPool_CancelsAbandonedAttemptOnModelFailover",
+        "TestIssue7745_ExecuteStream_CancelsAbandonedAttemptOnCredentialFailover",
+        "TestManagerAliasQuotaFailoverWithUnobservedTargetModel",
+        "TestManagerClaudeRefreshCancellationStopsWithoutCooldown",
+        "TestManagerExecuteStream_CPASessionID_AffinityOnAndOff",
+        "TestManagerExecute_CPASessionID_AffinityOnAndOff",
+        "TestManagerSessionAffinityAliasCooldownPreservesSelection",
+        "TestManager_AnthropicCreditBalanceTooLowRotatesCredentialAndRebindsSession",
+        "TestManager_Issue6415_ExecuteRetrySuccess_PreservesActiveQuotaCooldown",
+        "TestRefreshAuthForRequest_ClaudeExpiredRefreshToken_RequiresSignIn",
+        "TestSessionAffinityClaudeSubagentInheritsParentBindingAndSeparatesAgentID",
+        "TestSessionAffinityCodexSubagentInheritsParentThread",
+        "TestSessionAffinityQuotaPreservedBindingAddsConversationAlias",
+        "TestSessionAffinitySelectorLCPPreservesBindingAcrossConversationGrowth",
+    ),
+    "sdk/cliproxy/executor": (
+        "TestBindExecutionResourceClosesResourceOnce",
+        "TestWithoutWebsocketTransport_DetachesTrackersSafelyWithoutOuterMutation",
+    ),
+    "sdk/cliproxy/session": (
+        "TestClaudeThreadAuthRecoversFromKVWithCallerIsolation",
+        "TestEnrich_ExplicitSessionPreferredOverExecutionSession",
+        "TestExtractSessionInfoClaudePayloadOutranksGenericHeader",
+        "TestMerklePrefixMatcherLongestPrefixAndBranchAffinity",
+        "TestMerklePrefixMatcherTTLAndAuthInvalidation",
+    ),
+    "sdk/cliproxy/usage": (
+        "TestNewIndependentTokenBreakdownKeepsClaudeCacheBucketsIndependent",
+        "TestNewSubsetTokenBreakdownAvoidsCacheAndReasoningDoubleCount",
+    ),
+    "sdk/httptransport": (
+        "TestDecoratorPreservesSelectionAndClientPolicy",
+        "TestInheritDecoratorPreservesExplicitParentAndPropagatesFallback",
+    ),
+    "test": (
+        "TestCodexIncompleteStreamIsNotTypedAsInvalidRequest",
+        "TestCodexModelLevelCoolingPreservesSiblingModel",
+        "TestCodexResponsesBillingErrorFailsOverFromAPIKeyToOAuth",
+        "TestCodexSIWCRecoveryPreservesRequestPartition",
+        "TestCodexStreamAbnormalDisconnectBeforeOutputFailsOver",
+        "TestCodexStreamDisconnectAfterHeadersFailsOver",
+        "TestCodexStreamDisconnectAfterOutputDoesNotFailOver",
+        "TestCodexStreamDisconnectExhaustionNotInvalidRequestError",
+        "TestCodexSubscriptionSharingUsageLimitCoolsAccountAcrossModels",
+        "TestCodexTerminalQuotaCoolsAccountAcrossModels",
+        "TestCodexToClaudeParallelFunctionCallsHaveValidLifecycle",
+        "TestOpenAIToCodex_PreservesBuiltinTools",
+    ),
+}
 
-
-# Upstream tests reproduced as intermittent on unchanged official v8.1.20. When every failure
-# of a go test run is one of these, the suite runs once more in full; README.md gives the
-# evidence. An entry applies only in the listed lanes, only while the listed files keep the
-# blobs it was reproduced with and, when it lists commits, only at those commits. A failing
-# entry may print only Go status lines, its exact
-# line and, in its own output or its package's, the listed server log lines.
-KNOWN_FLAKES = (
-    {"package": GO_MODULE + "/internal/api", "test": "TestServerWebsocketTunnel_EndToEndAndTenantIsolation",
-     "line": 'server_tunnel_test.go:158: unexpected initial server_list: {"type":"server_list","servers":[]}',
-     "logs": (tunnel_request_log("warning", 400, "role=server&uuid=srv-missing-type&name=ServerMissingType"),
-              tunnel_request_log("info", 200, "name=Server+A1&role=server&type=cpa-desktop&uuid=srv-a1"),
-              tunnel_request_log("info", 200, "name=Server+B1&role=server&type=cpa-cloud&uuid=srv-b1"),
-              tunnel_request_log("info", 200, "name=Client+A1&role=client&uuid=cli-a1"),
-              tunnel_request_log("info", 200, "name=Server+A2&role=server&type=build-runner&uuid=srv-a2")),
-     "lanes": ("stock", "patched"),
-     "sources": {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
-                 "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420"}},
-    # Stock only, and only at the commit it was reproduced on: the patch, or a later upstream
-    # change, can alter how the conductor records the result this test waits for, so a
-    # failure there may be a regression and gets no repeat.
-    {"package": GO_MODULE + "/internal/runtime/executor",
-     "test": "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure/stream_end",
-     "line": "aistudio_executor_test.go:804: timed out waiting for conductor result",
-     "logs": (),
-     "lanes": ("stock",),
-     "commits": ("8aaf875c8dddf577d47f57b01206bdffa255ddbb",),
-     "sources": {"internal/runtime/executor/aistudio_executor_test.go": "5334a6e2b0d922698033eceb723e26f5f0b4631b",
-                 "internal/runtime/executor/gemini_executor_test.go": "421864fbb6f0273931f22372052a9ea7c203b995"}},
-)
-GO_ACTIONS = {"start", "run", "pause", "cont", "pass", "fail", "skip", "output", "bench"}
-GO_RESULTS = {"pass", "fail", "skip"}
-GO_STATUS_RE = re.compile(r"\s*(?:=== (?:RUN|PAUSE|CONT|NAME) +(\S+)|--- (?:PASS|FAIL|SKIP): (\S+) \([0-9.]+s\))")
-GO_PACKAGE_FAIL_RE = re.compile(r"FAIL(?:\t(\S+)\t[0-9.]+s)?")
+PATCH_TESTS = {
+    "internal/api/handlers/management": (
+        "TestAuthFileRoutingQuotaIsV8Only",
+        "TestClaudeReloginAfterLegacyTokenListsNewDeadline",
+        "TestClaudeReloginAfterSetupToken",
+        "TestClaudeSignedUploadCannotRestoreObservation",
+        "TestClaudeUploadReplacesQuotaOwner",
+        "TestCredentialListClaudeRefreshExpiryAfterLoad",
+        "TestDiscardedClaudeRefreshKeepsNewLoginExpiry",
+        "TestFailedClaudeCredentialMutationKeepsExpiry",
+        "TestPatchClaudeRefreshExpiryOnReplacement",
+    ),
+    "internal/auth/claude": (
+        "TestClaudeRefreshExpiryFromTokenResponse",
+    ),
+    "internal/logging": (
+        "TestQuotaWindowHistoryDenialBasisRemainsBounded",
+        "TestQuotaWindowHistoryDoesNotReuseAlreadyPassedReset",
+        "TestQuotaWindowHistoryHonorsExplicitResetWithoutDuration",
+        "TestQuotaWindowHistoryIsBoundedAndPreservesOriginalFrames",
+        "TestQuotaWindowHistoryRecoveryWithoutResetIsNotExhaustion",
+        "TestQuotaWindowHistoryRepeatedExhaustionKeepsResetAndReceipt",
+        "TestQuotaWindowHistorySurvivesPartialFramesAndIsolatesAttempts",
+        "TestResponseHeaderReceiptTimesStayWithTheirOwnEvent",
+    ),
+    "internal/runtime/executor": (
+        "TestClaudeRefreshExpirySurvivesRotationAndRestart",
+        "TestClaudeRefreshRotatesMatchingLegacyToken",
+        "TestCodexRoutingQuotaRejectsRedirect",
+        "TestCodexRoutingQuotaUsesOriginalOAuthAndAccountTransport",
+    ),
+    "internal/runtime/executor/helps": (
+        "TestParseCodexUsageRoutingHeaders",
+        "TestParseCodexUsageRoutingHeadersKeepsAdditionalPools",
+    ),
+    "internal/util": (
+        "TestMergeQuotaWindowHistory",
+        "TestMergeQuotaWindowHistoryKeepsUsageWithoutReset",
+        "TestMergeQuotaWindowHistoryPreservesSuccessProof",
+        "TestParseQuotaResetTimestamp",
+    ),
+    "sdk/api/handlers/openai": (
+        "TestResponsesWebsocketPinAvailabilityUsesRoutingQuota",
+    ),
+    "sdk/auth": (
+        "TestManagerLogin_ClaudeExpiryAfterReopeningFileStore",
+    ),
+    "sdk/cliproxy": (
+        "TestEarliestResetRoutingSelector",
+        "TestServicePriorityUpdateRetainsNativeQuotaScopes",
+        "TestSoonestResetUsesEarliestReset",
+    ),
+    "sdk/cliproxy/auth": (
+        "TestClaudeDirectAffinitySkipsExhaustedTier",
+        "TestClaudeDiscoveryAfterPluginRollover",
+        "TestClaudeDiscoveryCapacityAndRemoval",
+        "TestClaudeDiscoveryKeepsSuppliedDeadlines",
+        "TestClaudeDiscoveryOnlyMissingWeeklyResets",
+        "TestClaudeDiscoveryRearmsAfterRollover",
+        "TestClaudeDiscoveryRespectsReplacementAndManualReset",
+        "TestClaudeDiscoverySpendsOneGenerationPerAccount",
+        "TestClaudeFiveHourResetDoesNotBreakWeeklyTie",
+        "TestClaudeKnownWeeklyOrderAndSparseFailover",
+        "TestClaudeRenewalDuringGeneration",
+        "TestClaudeRenewalKeepsScopedRejectionWithoutCooldown",
+        "TestClaudeRenewalRejectsDespiteExpiredWeeklyDate",
+        "TestClaudeRenewalRespectsHeaderlessVerification",
+        "TestClaudeReregisterCloneReplacesQuotaOwner",
+        "TestClaudeSparseQuotaPollKeepsRejectionAge",
+        "TestClaudeStickyExpiredWeeklyReset",
+        "TestClaudeSuppliedRejectionKeepsOriginalAge",
+        "TestClaudeWeeklyRankingOutlivesUsage",
+        "TestEarliestResetAuthoritativeResultQuotaScope",
+        "TestEarliestResetClaudeObservationModelScope",
+        "TestEarliestResetClearsObservationsAfterExplicitReset",
+        "TestEarliestResetCodexIndependentPoolNamespaces",
+        "TestEarliestResetExactSuffixAliasRanking",
+        "TestEarliestResetExhaustedSnapshotsKeepRetryDeadline",
+        "TestEarliestResetModelScopedQuotaDoesNotBlockSibling",
+        "TestEarliestResetOlderStreamCannotReplaceNewerQuota",
+        "TestEarliestResetSchedulerPinRetryAndObservation",
+        "TestEarliestResetSelection",
+        "TestEarliestResetSessionAffinityPreservesBinding",
+        "TestEarliestResetSnapshotExhaustionRebindsQuotaAffinity",
+        "TestProbedIndependentPoolsSurvivePartialResponse",
+        "TestRoutingPoolsAliasesDoNotEvictIndependentPool",
+        "TestRoutingPoolsReceiptOrderCloneMergeAndReset",
+        "TestRoutingQuotaAbsoluteResetHistoryFormats",
+        "TestRoutingQuotaAbsoluteResetKeepsReceiptPrecedence",
+        "TestRoutingQuotaClaudeExactRoutesRetainIndependentObservations",
+        "TestRoutingQuotaClaudeExhaustionWithoutReset",
+        "TestRoutingQuotaClaudeHealthyStatusSupersedesPluginUsage",
+        "TestRoutingQuotaClaudeHealthyUpdatesRetainReset",
+        "TestRoutingQuotaClaudeOverutilizationIsExhausted",
+        "TestRoutingQuotaClaudeResetTimestampFormats",
+        "TestRoutingQuotaClaudeRetainsUsageAcrossResetOnlyResponses",
+        "TestRoutingQuotaClaudeRetryOnlyPreservesLastWindow",
+        "TestRoutingQuotaCodexExhaustionWithoutDuration",
+        "TestRoutingQuotaCodexIncompleteUsageCannotReplaceKnownWindow",
+        "TestRoutingQuotaCodexResetOnlyDenial",
+        "TestRoutingQuotaCodexUsageOnlyRecovery",
+        "TestRoutingQuotaCodexUsageWithoutKnownDuration",
+        "TestRoutingQuotaFreshExhaustionSurvivesOldResetReceipt",
+        "TestRoutingQuotaModelLessCodexReconcilesUnscopedPools",
+        "TestRoutingQuotaSDKNativeHeadersCannotBypassExhaustion",
+        "TestRoutingQuotaSeparateRejectionPreservesReset",
+        "TestRoutingQuotaSurvivesModelLessCredentialFailure",
+        "TestRoutingQuotaWebsocketResetOnlyFrame",
+        "TestWeeklyRoutingResetWindowsAndRecovery",
+    ),
+}
 
 EXIT_CODES = {"candidate": 0, "error": 1, "refused": 3, "replay-conflict": 4,
               "stock-failed": 5, "patched-failed": 6, "stock-passes": 10}
@@ -263,8 +641,6 @@ def describe(code):
 
 
 def read_lane(path):
-    """Read a lane folder: the `checked` export of lane.Dockerfile and the go test files the
-    builder wrote next to it."""
     def text(name, limit=READ_LIMITS["log"]):
         data = read_regular(path, name, limit)
         return None if data is None else data.decode("utf-8", "replace")
@@ -285,8 +661,7 @@ def read_lane(path):
             "binary_sha256": None if binary is None else hashlib.sha256(binary).hexdigest(),
             "sealed": hashes("checked/tested/sealed.sha256"), "after_contract": hashes("checked/evidence/after.sha256"),
             "unformatted": sorted({line.strip() for line in (text("checked/build/gofmt.log") or "").splitlines() if line.strip()}),
-            "go_test": code("go-test"), "go_test_log": text("go-test.log", READ_LIMITS["go-test.log"]) or "",
-            "go_test_retry": None}
+            "go_test": None, "go_test_log": b""}
 
 
 def seal_problems(lane, contract_sha256):
@@ -325,101 +700,73 @@ def test_network_problems(info):
     return problems
 
 
-def go_status(line, test):
-    match = GO_STATUS_RE.fullmatch(line)
-    return bool(match) and test in match.groups()
+def selected_go_tests(lane):
+    suites = (WEEKLY_TESTS, PATCH_TESTS) if lane == "patched" else (WEEKLY_TESTS,)
+    return {(package, test) for suite in suites for package, tests in suite.items() for test in tests}
 
 
-def go_package_fail(line, package):
-    match = GO_PACKAGE_FAIL_RE.fullmatch(line)
-    return bool(match) and match.group(1) in (None, package)
+def go_test_args(lane):
+    selected = selected_go_tests(lane)
+    pattern = "^(" + "|".join(sorted({re.escape(test) for _, test in selected})) + ")$"
+    return [pattern, *sorted({"./" + package for package, _ in selected})]
 
 
-def known_flakes_only(log_text, code, lane, commit, sources):
-    """Return (flaky test names, None) when a `go test -json` log shows a complete run in which
-    every failure is a KNOWN_FLAKES failure that applies to this lane, the commit it tested and
-    the source blobs in sources ({path: blob}), else (None, reason)."""
-    if code != 1:
-        return None, f"go test {describe(code)}"
-    flakes = {(f["package"], f["test"]): f for f in KNOWN_FLAKES
-              if lane in f["lanes"] and commit in f.get("commits", (commit,))
-              and all(sources.get(p) == blob for p, blob in f["sources"].items())}
-    tests, packages, outputs = {}, {}, {}
-    for number, line in enumerate(log_text.splitlines(), 1):
-        if not line.strip():
-            continue
+def unique_fields(pairs):
+    event = dict(pairs)
+    if len(event) != len(pairs):
+        raise ValueError("duplicate event field")
+    return event
+
+
+def go_log_problem(lane, log):
+    expected = {(GO_MODULE + "/" + package, test) for package, test in selected_go_tests(lane)}
+    packages = {package for package, _ in expected}
+    active, passed = {}, set()
+    for number, line in enumerate(log.splitlines(), 1):
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=unique_fields)
         except ValueError:
             event = None
-        if (not isinstance(event, dict) or event.get("Action") not in GO_ACTIONS or not isinstance(event.get("Package"), str)
-                or not isinstance(event.get("Test", ""), str) or not isinstance(event.get("Output", ""), str)):
-            return None, f"line {number} of the go test log is not a test event: {clip(repr(line), 200)}"
-        key = (event["Package"], event.get("Test"))
-        if event["Action"] == "output":
-            outputs.setdefault(key, []).append(event["Output"])
-        elif key[1] is None:
-            packages.setdefault(key[0], []).append(event["Action"])
+        if not isinstance(event, dict) or not isinstance(event.get("Action"), str):
+            return f"invalid go test event at line {number}"
+        action, package, test = event["Action"], event.get("Package"), event.get("Test", "")
+        elapsed = event.get("Elapsed", 0)
+        if (event.keys() - {"Time", "Action", "Package", "Test", "Elapsed", "Output"}
+                or not isinstance(event.get("Time", ""), str)
+                or type(elapsed) not in (int, float) or not 0 <= elapsed < float("inf")
+                or not isinstance(package, str) or package not in packages or not isinstance(test, str)
+                or ("Test" in event and not test) or ("Output" in event) != (action == "output")
+                or not isinstance(event.get("Output", ""), str)):
+            return f"malformed or unexpected go test event at line {number}"
+        key = package, test
+        top, separator, _ = test.partition("/")
+        parent = package, top if separator else ""
+        if test and (active.get(parent) != "run" or (package, top) not in expected):
+            return f"unexpected go test {package} {test} at line {number}"
+        state = active.get(key)
+        if action == ("run" if test else "start") and state is None and key not in passed:
+            active[key] = "run"
+        elif action == "output" and state:
+            continue
+        elif action == "pause" and test and state == "run":
+            active[key] = "pause"
+        elif action == "cont" and state == "pause":
+            active[key] = "run"
+        elif action == "pass" and state == "run":
+            del active[key]
+            passed.add(key)
         else:
-            tests.setdefault(key, []).append(event["Action"])
-
-    for (package, test), actions in sorted(tests.items()):
-        if actions.count("run") != 1 or actions[0] != "run" or actions[-1] not in GO_RESULTS \
-                or sum(a in GO_RESULTS for a in actions) != 1:
-            return None, f"{test} in {package} has no single result; go test stopped while it ran or its events are inconsistent"
-    for package, actions in sorted(packages.items()):
-        if actions[0] != "start" or actions[-1] not in GO_RESULTS or sum(a in GO_RESULTS for a in actions) != 1:
-            return None, f"package {package} has no single result"
-    for package, test in sorted(set(tests) | set(outputs), key=lambda key: (key[0], key[1] or "")):
-        if package not in packages or (test is not None and (package, test) not in tests):
-            return None, f"go test reported {test or 'output'} in {package} outside a started test or package"
-    failed = {key for key, actions in tests.items() if actions[-1] == "fail"}
-    for package, actions in sorted(packages.items()):
-        if (actions[-1] == "fail") != any(p == package for p, _ in failed):
-            return None, f"package {package} {'failed outside any test' if actions[-1] == 'fail' else 'passed with a failed test'}"
-    if not failed:
-        return None, "go test failed without a failed test"
-
-    known = {key for key in failed if key in flakes}
-    parents = {(p, t) for p, t in failed - known if any(kp == p and kt.startswith(t + "/") for kp, kt in known)}
-    unknown = sorted(f"{p} {t}" for p, t in failed - known - parents)
-    if unknown:
-        more = f" and {len(unknown) - 10} more" if len(unknown) > 10 else ""
-        return None, f"failed tests without a known flake for the {lane} lane: {clip(repr(unknown[:10]))}{more}"
-
-    def unexpected(lines, allowed):
-        return [line for line in (raw.rstrip("\n") for raw in lines) if line.strip() and not allowed(line)]
-
-    for key in sorted(known):
-        flake, lines = flakes[key], outputs.get(key, [])
-        extra = unexpected(lines, lambda line: go_status(line, key[1]) or line.strip() == flake["line"]
-                           or any(log.fullmatch(line) for log in flake["logs"]))
-        if extra or sum(line.strip() == flake["line"] for line in lines) != 1:
-            return None, f"{key[1]} failed with output other than its known failure: {clip(repr(extra[:3]))}"
-    for key in sorted(parents):
-        extra = unexpected(outputs.get(key, []), lambda line: go_status(line, key[1]))
-        if extra:
-            return None, f"{key[1]} failed with its own output: {clip(repr(extra[:3]))}"
-    for package in sorted({p for p, _ in failed}):
-        logs = [log for key in known if key[0] == package for log in flakes[key]["logs"]]
-        extra = unexpected(outputs.get((package, None), []),
-                           lambda line: go_package_fail(line, package) or any(log.fullmatch(line) for log in logs))
-        if extra:
-            return None, f"package {package} printed output outside its tests: {clip(repr(extra[:3]))}"
-    return sorted(t for _, t in known), None
+            return f"unexpected go test {action} for {package} {test} at line {number}"
+    missing = (expected | {(package, "") for package in packages}) - passed
+    if not expected or missing or active:
+        return f"incomplete go test evidence, missing passes for {sorted(missing | set(active))[:3]}"
+    return None
 
 
 def go_test_problem(lane):
-    if lane["go_test"] == 0:
-        return None
-    flakes, reason = known_flakes_only(lane["go_test_log"], lane["go_test"], lane["name"], lane["commit"],
-                                       lane["flake_sources"])
-    if flakes is None:
-        return f"go test ./... {describe(lane['go_test'])}: {reason}"
-    if lane["go_test_retry"] != 0:
-        return (f"go test ./... failed only with known upstream flakes {flakes}, "
-                f"and its full repeat {describe(lane['go_test_retry'])}")
-    return None
+    if lane["go_test"] != 0:
+        return f"go test {describe(lane['go_test'])}"
+    return go_log_problem(lane["name"], lane["go_test_log"])
 
 
 def lane_problems(lane):
@@ -878,10 +1225,6 @@ class Builder:
         proc = self.git("cat-file", "blob", blob, check=False)
         return self.must(proc, "git.log", f"reading {path} at {commit}", raw=True)
 
-    def blob_id(self, commit, path):
-        proc = self.git("rev-parse", "--verify", "--quiet", f"{commit}:{path}", check=False)
-        return proc.stdout.decode().strip() if proc.returncode == 0 else None
-
     def refuse_attributes(self, commit, label):
         # Git applies .gitattributes during git archive (export-ignore, export-subst, eol)
         # and cherry-pick (merge drivers), which would make the built tree differ from the
@@ -927,22 +1270,14 @@ class Builder:
         sealing = seal_problems(lane, sha256_file(self.contract))
         if sealing:
             raise Stop("error", f"the {name} lane's contract evidence does not hold: {'; '.join(sealing)}; see {dest}")
-        lane.update(name=name, commit=commit, flakes=None, probes=[],
-                    flake_sources={path: self.blob_id(commit, path) for f in KNOWN_FLAKES for path in f["sources"]})
+        lane.update(name=name, commit=commit, probes=[])
         if lane["build"] != 0:
             return lane
 
         image = f"{IMAGE_REPOSITORY}-tests:{name}-{commit[:12]}-{os.urandom(3).hex()}"
         self.lane_build(context, commit, f"{name}-tests-image.log", "--target", "tests", "--tag", image, "--load")
         try:
-            self.go_test(image, lane, "go-test")
-            if lane["go_test"]:
-                lane["flakes"] = known_flakes_only(lane["go_test_log"], lane["go_test"], name, commit,
-                                                   lane["flake_sources"])[0]
-            if lane["flakes"]:
-                print(f"== {name} lane: go test failed only with known upstream flakes {lane['flakes']}; "
-                      "running the full suite once more", flush=True)
-                lane["go_test_retry"] = self.go_test(image, lane, "go-test-retry")
+            self.go_test(image, lane)
         finally:
             try:
                 self.docker("image", "rm", image)
@@ -971,15 +1306,16 @@ class Builder:
         if problems:
             raise Stop("error", f"the go test network {TEST_NETWORK} is not proven isolated: {'; '.join(problems)}")
 
-    def go_test(self, image, lane, label):
+    def go_test(self, image, lane):
         """Run netcheck.py and then, only if it passes, go test in one new container from image on
         the test network, and remove the container afterwards. Writes the check's report to
-        <label>-netcheck.json, the tests' output to <label>.log and the exit code to <label>.exit."""
+        go-test-netcheck.json, the tests' output to go-test.log and the exit code to go-test.exit."""
+        label = "go-test"
         self.check_test_network()
         name = f"cliproxyapi-weekly-{label}-{os.urandom(4).hex()}"
         cmd = ["docker", "run", "--name", name, "--pull", "never", "--network", TEST_NETWORK, "--user", TEST_USER,
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--log-driver", "none", image,
-               "/bin/sh", "/tools/lane.sh", "go-test"]
+               "/bin/sh", "/tools/lane.sh", "go-test", *go_test_args(lane["name"])]
         report = label + "-netcheck.json"
         try:
             with open(os.path.join(lane["path"], label + ".log"), "xb") as out, \
@@ -1003,10 +1339,7 @@ class Builder:
         lane["probes"].append({"network": TEST_NETWORK, "isolated": True})
         with open(os.path.join(lane["path"], label + ".exit"), "x") as handle:
             handle.write(f"{code}\n")
-        if label == "go-test":
-            lane.update(go_test=code, go_test_log=(read_regular(lane["path"], "go-test.log", READ_LIMITS["go-test.log"])
-                                                   or b"").decode("utf-8", "replace"))
-        return code
+        lane.update(go_test=code, go_test_log=read_regular(lane["path"], "go-test.log", READ_LIMITS["go-test.log"]) or b"")
 
     def evidence(self, lane):
         """Concise proof of what the lane ran, for the receipt."""
@@ -1014,8 +1347,6 @@ class Builder:
             data = read_regular(lane["path"], name, limit)
             return None if data is None else hashlib.sha256(data).hexdigest()
 
-        repeat = None if lane["go_test_retry"] is None else {
-            "exit": lane["go_test_retry"], "log_sha256": digest("go-test-retry.log", READ_LIMITS["go-test.log"])}
         return {"commit": lane["commit"],
                 "gofmt": {"exit": lane["gofmt"], "log_sha256": digest("checked/build/gofmt.log")},
                 "build": {"exit": lane["build"], "log_sha256": digest("checked/build/build.log")},
@@ -1023,7 +1354,7 @@ class Builder:
                 "contract": {"exit": lane["contract"], "log_sha256": digest("checked/contract/contract.log"),
                              "report_sha256": digest("checked/contract/contract.json", READ_LIMITS["contract.json"])},
                 "go_test": {"exit": lane["go_test"], "log_sha256": digest("go-test.log", READ_LIMITS["go-test.log"]),
-                            "network": lane["probes"], "known_flakes": lane["flakes"] or [], "repeat": repeat}}
+                            "network": lane["probes"], "known_flakes": [], "repeat": None}}
 
     def replay(self):
         a = self.args

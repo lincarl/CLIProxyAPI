@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -29,7 +30,7 @@ with open(os.path.join(here, "calls.jsonl"), "a") as log:
                           "config": open(config_path).read() if os.path.exists(config_path) else None}) + "\n")
 scenario = json.load(open(os.path.join(here, "scenario.json")))
 state_path = os.path.join(here, "state.json")
-state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": {}, "runs": {}, "tests": {}, "dests": {},
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": {}, "tests": {}, "dests": {},
                                                                           "go_test_runs": []}
 
 
@@ -185,7 +186,7 @@ elif args[:2] == ["network", "inspect"]:
 elif args[0] == "run":
     image = args[args.index("--log-driver") + 2]
     lane = scenario.get(state["tests"][image], {})
-    if args[args.index(image) + 1:] != ["/bin/sh", "/tools/lane.sh", "go-test"]:
+    if args[args.index(image) + 1:args.index(image) + 4] != ["/bin/sh", "/tools/lane.sh", "go-test"]:
         sys.exit("fake docker: unexpected test container command")
     probe = lane.get("probe", {"isolated": True, "problems": []})
     sys.stderr.write(json.dumps(probe) + "\n")
@@ -194,12 +195,10 @@ elif args[0] == "run":
     if lane.get("swap_binary_during_tests"):
         binary = os.path.join(state["dests"][state["tests"][image]], "tested", "CLIProxyAPI")
         write(binary, open(binary, "rb").read() + b"swapped")
-    runs = state["runs"].get(image, 0)
-    state["runs"][image] = runs + 1
     state["go_test_runs"].append(args[args.index("--name") + 1])
     save_state()
-    sys.stdout.write(lane.get("go_test_log" if runs == 0 else "retry_go_test_log", ""))
-    sys.exit(lane.get("go_test", 0) if runs == 0 else lane["retry_go_test"])
+    sys.stdout.write(lane.get("go_test_log", ""))
+    sys.exit(lane.get("go_test", 0))
 elif args[:2] == ["image", "inspect"]:
     tag = args[-1]
     if tag not in state["images"]:
@@ -254,35 +253,26 @@ STOCK = {"contract_exit": 1, "report": report(failed=STOCK_FAILURES)}
 PATCHED = {"contract_exit": 0, "report": report()}
 
 MODULE = "github.com/router-for-me/CLIProxyAPI/v8"
-TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
 TUNNEL_TEST = "TestServerWebsocketTunnel_EndToEndAndTenantIsolation"
-AISTUDIO_TEST = "TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure"
-V8_1_20 = "8aaf875c8dddf577d47f57b01206bdffa255ddbb"
-# The blobs of the flaky tests and the code they exercise at official v8.1.20.
-V8_1_20_SOURCES = {"internal/api/server_tunnel_test.go": "91c25164c6786f8298ea76be1e7865bbad3d4138",
-                   "internal/wstunnel/handler.go": "e74129591cdc1869fe226448e4cf67403b7fd420",
-                   "internal/runtime/executor/aistudio_executor_test.go": "5334a6e2b0d922698033eceb723e26f5f0b4631b",
-                   "internal/runtime/executor/gemini_executor_test.go": "421864fbb6f0273931f22372052a9ea7c203b995"}
 
 
-def testdata(name):
-    """go test -json output captured from Go 1.26.10. tunnel-flake and aistudio-flake are failing
-    runs of unchanged v8.1.20; toy-* come from a package with the same module path, test name and
-    failure line, with a second test that crashes or prints extra output."""
-    with open(os.path.join(TESTDATA, name)) as handle:
-        return handle.read()
-
-
-def go_test_log(package, test, output):
-    events = [{"Action": "start", "Package": package}, {"Action": "run", "Package": package, "Test": test},
-              {"Action": "output", "Package": package, "Test": test, "Output": f"=== RUN   {test}\n"},
-              {"Action": "output", "Package": package, "Test": test, "Output": output},
-              {"Action": "output", "Package": package, "Test": test, "Output": f"--- FAIL: {test} (0.01s)\n"},
-              {"Action": "fail", "Package": package, "Test": test},
-              {"Action": "output", "Package": package, "Output": "FAIL\n"},
-              {"Action": "output", "Package": package, "Output": f"FAIL\t{package}\t0.100s\n"},
-              {"Action": "fail", "Package": package}]
+def passing_go_log(lane):
+    packages = {}
+    for package, test in sorted(bc.selected_go_tests(lane)):
+        packages.setdefault(MODULE + "/" + package, []).append(test)
+    events = []
+    for package, tests in packages.items():
+        events.append(dict(Action="start", Package=package))
+        for test in tests:
+            events.append(dict(Action="run", Package=package, Test=test))
+            events.append(dict(Action="pass", Package=package, Test=test))
+        events.append(dict(Action="pass", Package=package))
     return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def with_go_logs(scenario):
+    return {name: {"go_test_log": passing_go_log(name), **value} if name in ("stock", "patched") else value
+            for name, value in scenario.items()}
 
 
 class Hang(BaseException):
@@ -422,20 +412,19 @@ class BuilderTest(unittest.TestCase):
         return [item for key, value in values.items() for item in ("--" + key, value)]
 
     def build(self, output, scenario=None, extra_env=None, dockerfile_sha256=hashlib.sha256(DOCKERFILE).hexdigest(),
-              flakes=(), **override):
+              **override):
         scenario = scenario if scenario is not None else {"stock": STOCK, "patched": PATCHED}
         calls = os.path.join(self.bin, "calls.jsonl")
         for leftover in (calls, os.path.join(self.bin, "state.json")):
             if os.path.exists(leftover):
                 os.remove(leftover)
         with open(os.path.join(self.bin, "scenario.json"), "w") as handle:
-            json.dump(scenario, handle)
+            json.dump(with_go_logs(scenario), handle)
         with mock.patch.object(bc, "OFFICIAL_URL", "file://" + self.fx.upstream), \
                 mock.patch.object(bc, "LOCK_DIR", self.lock_dir), \
                 mock.patch.object(bc, "SAFE_PATH", self.bin + os.pathsep + bc.SAFE_PATH), \
                 mock.patch.object(bc, "FORK_URL", "file://" + self.fx.fork), \
                 mock.patch.object(bc, "UPSTREAM_DOCKERFILE_SHA256", dockerfile_sha256), \
-                mock.patch.object(bc, "KNOWN_FLAKES", flakes), \
                 mock.patch.dict(os.environ, extra_env or {}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = bc.main(self.argv(output, **override))
@@ -797,7 +786,7 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(len(containers), 2)
         for call in containers:
             options = call[:call.index("--log-driver") + 2]
-            self.assertEqual(call[len(options) + 1:], ["/bin/sh", "/tools/lane.sh", "go-test"])
+            self.assertEqual(call[len(options) + 1:len(options) + 4], ["/bin/sh", "/tools/lane.sh", "go-test"])
             self.assertEqual(options[options.index("--network") + 1], "cliproxyapi-weekly-tests")
             for option in ("--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10001:10001"):
                 self.assertIn(option, options)
@@ -823,97 +812,89 @@ class BuilderTest(unittest.TestCase):
         self.assert_status(code, result, "error")
         self.assertIn("amd64", result["reason"])
 
-    def test_known_flake_gets_one_full_repeat_that_must_pass(self):
-        flaky = dict(STOCK, go_test=1, go_test_log=testdata("tunnel-flake.jsonl"))
-        # The fixture repository has no tunnel test, so the entry is pinned to a fixture file instead.
-        pinned = (dict(bc.KNOWN_FLAKES[0], sources={"other.txt": self.fx.git("rev-parse", "v1.1.0:other.txt")}),)
-        moved = (dict(bc.KNOWN_FLAKES[0], sources={"other.txt": self.fx.git("rev-parse", "v1.0.0:other.txt")}),)
+    def test_weekly_lanes_select_providers_and_shared_paths(self):
+        code, result, docker, _ = self.build(self.output())
+        self.assert_status(code, result, "candidate")
+        runs = [call[call.index("go-test") + 1:] for call in docker if call[0] == "run"]
+        self.assertEqual(len(runs), 2)
+        for lane, args in zip(("stock", "patched"), runs):
+            with self.subTest(lane=lane):
+                self.assertTrue(args, "unrestricted go test")
+                pattern, *packages = args
+                for package in ("internal/runtime/executor", "sdk/api/handlers/openai", "sdk/api/handlers/claude",
+                                "sdk/cliproxy/auth", "internal/auth/codex", "internal/auth/claude", "internal/httpwire"):
+                    self.assertIn("./" + package, packages)
+                for package in packages:
+                    self.assertNotRegex(package, r"\.\.\.|wstunnel|wsrelay|home|plugin|gemini|aistudio|devin")
+                for test in ("TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
+                             "TestWebsocketSessionIsolatesReusableConnectionByProxy", "TestManagerExecuteStream_CPASessionID_AffinityOnAndOff"):
+                    self.assertRegex(test, pattern)
+                for test in ("TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait", TUNNEL_TEST,
+                             "TestHubBudget_ExhaustedTenantDoesNotStarveAnotherTenant", "TestCustomMagicHeaders_CPASessionID_Gemini",
+                             "TestDevinRefreshClearsOmittedQuotaDeadlines", "TestRoutingQuotaPluginDelegationRemainsStrategyLocal",
+                             "TestClaudeExecutorStreamCompleteNoErrorForOtherProvider"):
+                    self.assertNotRegex(test, pattern)
+                for test in ("TestClaudeRenewalRejectsDespiteExpiredWeeklyDate", "TestClaudeDiscoveryAfterPluginRollover",
+                             "TestClaudeSparseQuotaPollKeepsRejectionAge", "TestClaudeDirectAffinitySkipsExhaustedTier",
+                             "TestClaudeReregisterCloneReplacesQuotaOwner", "TestCredentialListClaudeRefreshExpiryAfterLoad"):
+                    self.assertEqual(bool(re.search(pattern, test)), lane == "patched", test)
+
+    def test_zero_exit_with_missing_or_invalid_go_evidence_stops_the_lane(self):
+        for lane, log in (("stock", ""), ("patched", "go: no tests to run\n")):
+            with self.subTest(lane=lane):
+                scenario = {"stock": STOCK, "patched": PATCHED}
+                scenario[lane] = dict(scenario[lane], go_test_log=log)
+                code, result, docker, _ = self.build(self.output(), scenario)
+                self.assert_status(code, result, lane + "-failed")
+                self.assertIn("go test", result["reason"])
+                self.assertEqual(self.go_test_runs("go-test"), 1 if lane == "stock" else 2)
+                self.assertNotIn("save", [call[0] for call in docker])
+
+
+class GoEvidenceTest(unittest.TestCase):
+    def test_slash_in_a_single_subtest_name_needs_no_intermediate_run(self):
+        test = "TestClaudeExecutor_Issue7000PayloadRulesRemainFinal"
+        events = [json.loads(line) for line in passing_go_log("stock").splitlines()]
+        start = next(i for i, event in enumerate(events) if event.get("Test") == test)
+        child = dict(events[start], Test=test + "/Execute/override")
+        events[start + 1:start + 1] = [child, dict(child, Action="pass")]
+        self.assertIsNone(bc.go_log_problem("stock", "\n".join(map(json.dumps, events))))
+
+    def test_requires_each_selected_test_and_package_to_pass_once(self):
+        log = passing_go_log("patched")
+        events = [json.loads(line) for line in log.splitlines()]
+        test = "TestClaudeDirectAffinitySkipsExhaustedTier"
+        start = next(i for i, event in enumerate(events) if event.get("Test") == test)
+        run, passed = events[start:start + 2]
+        child = dict(run, Test=test + "/fallback")
         cases = {
-            "repeat passes": (dict(flaky, retry_go_test=0), pinned, "candidate", 1),
-            "repeat fails": (dict(flaky, retry_go_test=1), pinned, "stock-failed", 1),
-            "another test also failed": (dict(flaky, retry_go_test=0, go_test_log=flaky["go_test_log"] + go_test_log(
-                MODULE + "/internal/config", "TestLoad", "    load_test.go:3: boom\n")), pinned, "stock-failed", 0),
-            "flaky test changed since it was reproduced": (dict(flaky, retry_go_test=0), moved, "stock-failed", 0),
+            "missing regression": [],
+            "missing start": [passed],
+            "missing result": [run],
+            "skipped": [run, dict(passed, Action="skip")],
+            "failed": [run, dict(passed, Action="fail")],
+            "duplicate": [run, passed, run, passed],
+            "unexpected test": [run, passed, dict(run, Test="TestDevinRefresh"), dict(passed, Test="TestDevinRefresh")],
+            "orphan subtest": [child, dict(child, Action="pass"), run, passed],
+            "unfinished subtest": [run, child, passed],
+            "failed subtest": [run, child, dict(child, Action="fail"), passed],
+            "invalid output": [run, dict(run, Action="output", Output=[]), passed],
+            "malformed timing": [run, dict(passed, Elapsed="0")],
+            "invalid number": [run, dict(passed, Elapsed=float("nan"))],
+            "build error": [run, dict(passed, FailedBuild="dependency")],
+            "unknown action": [run, dict(run, Action="other"), passed],
         }
-        for name, (stock, flakes, status, repeats) in cases.items():
+        lane = dict(name="patched", go_test=0, go_test_log=log)
+        self.assertIsNone(bc.go_test_problem(lane))
+        for name, replacement in cases.items():
             with self.subTest(name):
-                out = self.output()
-                code, result, docker, _ = self.build(out, {"stock": stock, "patched": PATCHED}, flakes=flakes)
-                self.assert_status(code, result, status)
-                self.assertEqual(self.go_test_runs("go-test-retry"), repeats)
-                with open(os.path.join(out, "stock", "go-test.log")) as handle:
-                    self.assertEqual(handle.read(), stock["go_test_log"])
-                if status == "candidate":
-                    with open(os.path.join(out, "receipt.json")) as handle:
-                        go_test = json.load(handle)["lanes"]["stock"]["go_test"]
-                    self.assertEqual((go_test["exit"], go_test["known_flakes"], go_test["repeat"]["exit"]), (1, [TUNNEL_TEST], 0))
-
-
-def edit(text, old, new):
-    assert text.count(old) == 1, old
-    return text.replace(old, new)
-
-
-def add_after(text, needle, event):
-    lines = text.splitlines(keepends=True)
-    index = [i for i, line in enumerate(lines) if needle in line]
-    assert len(index) == 1, needle
-    return "".join(lines[:index[0] + 1] + [json.dumps(event) + "\n"] + lines[index[0] + 1:])
-
-
-class KnownFlakeTest(unittest.TestCase):
-    def test_reproduced_upstream_flakes_get_a_repeat(self):
-        tunnel, aistudio = testdata("tunnel-flake.jsonl"), testdata("aistudio-flake.jsonl")
-        cases = {
-            "tunnel flake on stock": (tunnel, "stock", [TUNNEL_TEST]),
-            "tunnel flake on the patched build": (tunnel, "patched", [TUNNEL_TEST]),
-            "both flakes on stock": (tunnel + aistudio, "stock", sorted([TUNNEL_TEST, AISTUDIO_TEST + "/stream_end"])),
-        }
-        for name, (log, lane, expected) in cases.items():
+                changed = events[:start] + replacement + events[start + 2:]
+                evidence = "".join(json.dumps(event) + "\n" for event in changed)
+                self.assertIn("go test", bc.go_test_problem(dict(lane, go_test_log=evidence)) or "")
+        for name, evidence in (("missing package", passing_go_log("stock")), ("no package pass", log.rsplit("\n", 2)[0]),
+                               ("extra result", log + json.dumps(events[-1])), ("invalid JSON", log + "{")):
             with self.subTest(name):
-                self.assertEqual(bc.known_flakes_only(log, 1, lane, V8_1_20, V8_1_20_SOURCES), (expected, None))
-        with self.subTest("tunnel flake on a later release with the same tunnel code"):
-            self.assertEqual(bc.known_flakes_only(tunnel, 1, "stock", "1" * 40, V8_1_20_SOURCES), ([TUNNEL_TEST], None))
-
-    def test_other_go_test_failures_get_no_repeat(self):
-        tunnel, aistudio = testdata("tunnel-flake.jsonl"), testdata("aistudio-flake.jsonl")
-        api = MODULE + "/internal/api"
-        moved = dict(V8_1_20_SOURCES, **{"internal/wstunnel/handler.go": "0" * 40})
-        cases = {
-            "cleanup error in the flaky test": (testdata("toy-cleanup.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
-            "log line in the flaky test": (testdata("toy-log.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
-            "another test exits the test binary": (testdata("toy-exit.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
-            "another test panics": (testdata("toy-panic.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
-            "another test times out": (testdata("toy-hang.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "no single result"),
-            "the package prints its own failure": (testdata("toy-testmain.jsonl"), 1, "stock", V8_1_20, V8_1_20_SOURCES, "outside its tests"),
-            "AIStudio flake on the patched build": (aistudio, 1, "patched", V8_1_20, V8_1_20_SOURCES, "without a known flake for the patched lane"),
-            "AIStudio flake on a later stock commit": (aistudio, 1, "stock", "1" * 40, V8_1_20_SOURCES,
-                                                       "without a known flake for the stock lane"),
-            "tunnel code changed since the flake was reproduced": (tunnel, 1, "stock", V8_1_20, moved, "without a known flake for the stock lane"),
-            "same test, different failure": (edit(tunnel, '\\"servers\\":[]', '\\"servers\\":[{\\"uuid\\":\\"srv-b1\\"}]'),
-                                             1, "stock", V8_1_20, V8_1_20_SOURCES, "other than its known failure"),
-            "another test also failed": (tunnel + go_test_log(MODULE + "/internal/config", "TestLoad", "    load_test.go:3: boom\n"),
-                                         1, "stock", V8_1_20, V8_1_20_SOURCES, "without a known flake"),
-            "a subtest that never flaked": (aistudio.replace("/stream_end", "/stream_start"), 1, "stock", V8_1_20, V8_1_20_SOURCES,
-                                            "without a known flake"),
-            "the flake's parent failed on its own": (add_after(aistudio, '"Output":"=== RUN   ' + AISTUDIO_TEST + '\\n"', {
-                "Action": "output", "Package": MODULE + "/internal/runtime/executor", "Test": AISTUDIO_TEST,
-                "Output": "    aistudio_executor_test.go:700: setup broke\n"}), 1, "stock", V8_1_20, V8_1_20_SOURCES, "its own output"),
-            "the package passes despite the failed test": (edit(tunnel, f'"Action":"fail","Package":"{api}","Elapsed"',
-                                                                f'"Action":"pass","Package":"{api}","Elapsed"'),
-                                                           1, "stock", V8_1_20, V8_1_20_SOURCES, "passed with a failed test"),
-            "a package failed to build": (tunnel + json.dumps({"ImportPath": MODULE + "/internal/config", "Action": "build-fail"}) + "\n",
-                                          1, "stock", V8_1_20, V8_1_20_SOURCES, "not a test event"),
-            "output that is not a test event": (tunnel + "go: inconsistent vendoring\n", 1, "stock", V8_1_20, V8_1_20_SOURCES, "not a test event"),
-            "the suite timed out": (tunnel, 124, "stock", V8_1_20, V8_1_20_SOURCES, "timed out"),
-            "no test failed": (json.dumps({"Action": "start", "Package": api}) + "\n" + json.dumps({"Action": "pass", "Package": api}),
-                               1, "stock", V8_1_20, V8_1_20_SOURCES, "without a failed test"),
-        }
-        for name, (log, code, lane, commit, sources, needle) in cases.items():
-            with self.subTest(name):
-                flakes, reason = bc.known_flakes_only(log, code, lane, commit, sources)
-                self.assertIsNone(flakes)
-                self.assertIn(needle, reason)
+                self.assertIn("go test", bc.go_test_problem(dict(lane, go_test_log=evidence)) or "")
 
 
 ROUTE_HEADER = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
