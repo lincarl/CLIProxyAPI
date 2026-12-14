@@ -827,8 +827,13 @@ class BuilderTest(unittest.TestCase):
                 for package in packages:
                     self.assertNotRegex(package, r"\.\.\.|wstunnel|wsrelay|home|plugin|gemini|aistudio|devin")
                 for test in ("TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
+                             "TestManagementV8SessionAffinityRelease", "TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue",
                              "TestWebsocketSessionIsolatesReusableConnectionByProxy", "TestManagerExecuteStream_CPASessionID_AffinityOnAndOff"):
                     self.assertRegex(test, pattern)
+                for mixed_home_case in ("TestManagementV8SessionAffinityAccessControlAndNoV0Route",
+                                        "TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode",
+                                        "TestCodexAutoRefreshRequiresRenewalCredential"):
+                    self.assertNotRegex(mixed_home_case, pattern)
                 for test in ("TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait", TUNNEL_TEST,
                              "TestHubBudget_ExhaustedTenantDoesNotStarveAnotherTenant", "TestCustomMagicHeaders_CPASessionID_Gemini",
                              "TestDevinRefreshClearsOmittedQuotaDeadlines", "TestRoutingQuotaPluginDelegationRemainsStrategyLocal",
