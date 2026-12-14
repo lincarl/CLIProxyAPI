@@ -353,9 +353,11 @@ Keep Codex Live transport and Responses WebSockets. Exclude other providers,
 the AIStudio relay, separate tunnel, Home-only and plugin-only cases, including
 named subtests. Go matches slash-separated components, so the filters check
 four levels of subtests. The log check rejects out-of-scope matches at any
-depth. Shared assertions can use other fixtures, including normalized quota
-observations. The server exit helper runs only as a child. The optional TLS
-capture needs an external proxy.
+depth. Keep standalone routing cases labeled `home=false`. `REQUIRED_CHILDREN`
+requires the Claude failover and Codex WebSocket account checks even though
+those cases use other providers as fixtures. `OTHER_CASES` excludes tables
+with only unrelated children. The server exit helper runs only as a child.
+The optional TLS capture needs an external proxy.
 Review new packages, mixed files, subtest names and platform build tags when
 updating these rules. Discovery assumes gofmt-style top-level `Test` functions
 and the Linux builder. Go compiles whole test packages and runs `TestMain`.

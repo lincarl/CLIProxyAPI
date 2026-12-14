@@ -76,6 +76,7 @@ REQUIRED_TESTS = {
     "internal/logging": ("TestWithFreshResponseHeadersHolderIsolatesAttempts",),
     "internal/registry": ("TestAvailableModelsKeepsHealthyProviderDuringCredentialQuota",),
     "internal/runtime/executor": (
+        "TestApplyPatchActualCodexExecutorNativePassthrough",
         "TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
         "TestClaudeExecutor_Issue7000PayloadRulesRemainFinal", "TestWebsocketSessionIsolatesReusableConnectionByProxy",
     ),
@@ -106,7 +107,8 @@ REQUIRED_TESTS = {
                                 "TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredential"),
     "sdk/auth": ("TestFileTokenStoreCodexLoginReplacementIsExplicit",),
     "sdk/cliproxy": ("TestClaudeThreadSurvivesExecutorRebinding",),
-    "sdk/cliproxy/auth": ("TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue",
+    "sdk/cliproxy/auth": ("TestResolveCodexAPIKeyConfigIgnoresFileBackedAuthWithSharedBaseURL",
+                          "TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue",
                           "TestRefreshAuthForRequest_ClaudeExpiredRefreshToken_RequiresSignIn",
                           "TestManagerExecuteStream_CPASessionID_AffinityOnAndOff"),
     "sdk/cliproxy/credentials": ("TestExecutionOptionsFromConfigUsesOneCompatibilityKey",),
@@ -165,13 +167,48 @@ OTHER = re.compile(r"aistudio|antigravity|copilot|deepseek|devin|gemini|google_?
 MIXED_ONLY = re.compile(r"grok|kimi|plugin|metasignature|formeta_|routedmetatarget|interactionmodel|"
                         r"openai_(speech|videos|decisions)|openai_compat_executor_video|handlers_speech|"
                         r"conductor_speech|response_model_rewriter_interaction|issue7513_|service_snapshot_runtime_state", re.I)
-SUBTEST_SKIP = (r"(?i:home|aistudio|antigravity|copilot|deepseek|devin|gemini|google.?ultra|grok|interactions|"
+SUBTEST_SKIP = (r"(?i:home($|[^=]|=true)|aistudio|antigravity|copilot|deepseek|devin|gemini|google.?ultra|grok|interactions|"
                 r"kimi|muse|vertex|xai|(^|_)meta($|_))")
 QUOTA_FIXTURES = {"TestClaudeDiscoveryKeepsSuppliedDeadlines", "TestRoutingQuotaLatePublicationRespectsPriorBoundary",
                   "TestRoutingQuotaSameWindowUpdatePreservesDenialBasis"}
-OTHER_TABLES = {"TestCodexSharedFormatNonOpenAIIncludeIsolation_Issue7833",
-                "TestStripThinkingConfig_SnakeCaseAndCamelCaseContainers",
-                "TestSummaryConfig_SnakeCaseAndCamelCaseContainers"}
+OTHER_CASES = {
+    "TestRefreshCredentialSkipsMetaWithExistingKey", "TestMergeExistingAuthMetadataMetaDoesNotRestoreOldKey",
+    "TestCodexSharedFormatNonOpenAIIncludeIsolation_Issue7833",
+    "TestStripThinkingConfig_SnakeCaseAndCamelCaseContainers",
+    "TestSummaryConfig_SnakeCaseAndCamelCaseContainers",
+    "TestLookupStaticModelInfoWithChannelQualifier",
+    "TestApplyPatchRepairOrdinaryEmptyHTTPPassthrough",
+    "TestApplyPatchRepairResponsesSourceTerminalHTTP",
+    "TestApplyPatchRepairResponsesSourceTerminalNonStream",
+    "TestApplyPatchResponsesInvalidTerminalUsage",
+    "TestCredentialPatchProviderSettingsMatchReload",
+    "TestApplyModelPrefixes_PreservesExplicitPublishedNames",
+    "TestMixedNodeModelFeedbackUsesSharedExecutionAndResetClocks",
+    "TestPickNextMixedLegacy_CanonicalSchedulingProviderAliases",
+    "TestProjectedModelAvailabilityPublishedLegacyAccountCooldowns",
+    "TestProjectedModelAvailabilityPublishedLegacyKeys",
+    "TestPublishedModelRouteSuffix",
+    "TestResponsesWebsocketPublishedAliasPinHonorsSourceCooldown",
+    "TestRestoreCooldownStatesReconcilesPublishedForceBeforeSelection",
+    "TestRestoreLegacyAfterNewerObservation",
+    "TestRestoreLegacyObservationPreservesValidLayers",
+    "TestReviewMergedWrappedQuotaPreservesNonQuotaAfterReset",
+    "TestReviewOverlayQuotaResetIsNotModelSuccess",
+    "TestReviewOverlayWrappedFailureKeepsLongerIndependentCooldown",
+    "TestReviewProbeDiagnosticAfterAccountWrap",
+    "TestReviewProbeDiagnosticDoesNotSupersedeWrappedFailure",
+    "TestReviewProbeLegacyAggregateDoesNotBecomeAccountForce",
+    "TestReviewRestoreLegacyFailureAfterSuccessUnderLiveWrap",
+    "TestReviewRestoreLegacyWrapPreservesLiveIndependentFailure",
+    "TestStreamRewriter_RewriteChunk_LiveDerivedProviderChunks",
+    "TestWarnLogAuthUnavailable_CanonicalSchedulingProviderAliases",
+}
+CLAUDE_TRANSITION = "TestSessionAffinityMixedRouteCrossProviderTransitions"
+CODEX_SWITCH = "TestResponsesWebsocketSwitchesPinnedAuthAcrossProviders"
+REQUIRED_CHILDREN = {
+    ("sdk/cliproxy/auth", CLAUDE_TRANSITION): ("antigravity_to_claude_does_not_pin_claude",),
+    ("sdk/api/handlers/openai", CODEX_SWITCH): ("xai_SSE", "xai_websocket", "xai_websocket_different_model"),
+}
 SHARED_CASES = {
     "TestClaudeDiscoveryAfterPluginRollover", "TestRoutingQuotaClaudeHealthyStatusSupersedesPluginUsage",
     "TestConvertClaudeRequestToCodex_IgnoresMetaSignatureForNonMetaTargets",
@@ -409,13 +446,13 @@ def test_network_problems(info):
 
 def selected_go_tests(lane):
     suites = (REQUIRED_TESTS, PATCH_TESTS) if lane == "patched" else (REQUIRED_TESTS,)
-    return {(package, test) for suite in suites for package, tests in suite.items() for test in tests}
+    return set(REQUIRED_CHILDREN) | {(package, test) for suite in suites for package, tests in suite.items() for test in tests}
 
 
 def excluded_name(name):
     return name not in SHARED_CASES and (
         name in {"TestServerExitHelper", "TestClaudeCodeTLSClientHelloCapture"}
-        or name in OTHER_TABLES or OTHER.search(name) or MIXED_ONLY.search(name))
+        or name in OTHER_CASES or OTHER.search(name) or MIXED_ONLY.search(name))
 
 
 def in_scope(package, file, name):
@@ -425,6 +462,14 @@ def in_scope(package, file, name):
         return False
     return (package not in SHARED_FILES or PROVIDER.search(file) or PROVIDER.search(name)
             or re.match(SHARED_FILES[package], file))
+
+
+def other_test_prefixes(names, parent):
+    prefixes = set()
+    for name in names - {parent}:
+        common = os.path.commonprefix((name, parent))
+        prefixes.add(name + "$" if common == name else name[:len(common) + 1])
+    return "^(" + "|".join(sorted(prefixes)) + ")"
 
 
 def go_test_plan(lane, declarations):
@@ -450,6 +495,12 @@ def go_test_plan(lane, declarations):
         plugin = ".plugin|plugin[^=]" if names & QUOTA_FIXTURES else "plugin"
         child = f"({SUBTEST_SKIP}|(?i:{plugin}))"
         levels = ["^Test.*/" + ".*/" * depth + child for depth in range(4)]
+        for parent, provider in ((CLAUDE_TRANSITION, "antigravity"), (CODEX_SWITCH, "xai")):
+            if parent in names:
+                levels[0] = levels[0].replace("|" + provider + "|", "|")
+                levels.insert(1, other_test_prefixes(names, parent) + "/(?i:" + provider + ")")
+        if CLAUDE_TRANSITION in names:
+            levels.insert(1, "^" + CLAUDE_TRANSITION + "$/^claude_to_antigravity_pins_antigravity$")
         run, skip = "^Test", "|".join(["(?i:" + OTHER.pattern + ")", *levels])
         if len(omit) > len(names):
             run = "^(" + "|".join(sorted(names)) + ")$"
@@ -470,6 +521,8 @@ def unique_fields(pairs):
 def go_log_problem(lane, log, selected=None):
     required = selected_go_tests(lane)
     expected = {(GO_MODULE + "/" + package, test) for package, test in required.union(selected or ())}
+    children = {(GO_MODULE + "/" + package, root + "/" + child)
+                for (package, root), names in REQUIRED_CHILDREN.items() for child in names}
     packages = {package for package, _ in expected}
     active, passed = {}, set()
     for number, line in enumerate(log.splitlines(), 1):
@@ -495,7 +548,7 @@ def go_log_problem(lane, log, selected=None):
                      or (selected is not None and (package, top) not in expected)
                      or excluded_name(top)
                      or ("plugin" in child.lower() and top not in QUOTA_FIXTURES)
-                     or any(re.search(SUBTEST_SKIP, part) for part in child.split("/"))):
+                     or (key not in children and any(re.search(SUBTEST_SKIP, part) for part in child.split("/")))):
             return f"unexpected go test {package} {test} at line {number}"
         state = active.get(key)
         if action == ("run" if test else "start") and state is None and key not in passed:
@@ -511,7 +564,7 @@ def go_log_problem(lane, log, selected=None):
             passed.add(key)
         else:
             return f"unexpected go test {action} for {package} {test} at line {number}"
-    missing = (expected | {(package, "") for package in packages}) - passed
+    missing = (expected | children | {(package, "") for package in packages}) - passed
     if not expected or missing or active:
         return f"incomplete go test evidence, missing passes for {sorted(missing | set(active))[:3]}"
     return None
