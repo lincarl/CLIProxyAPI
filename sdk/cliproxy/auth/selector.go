@@ -1921,12 +1921,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	entry := selectorLogEntry(ctx)
+	now := s.now()
+	availabilityCandidates := auths
+	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+		availabilityCandidates = positiveWeightAuths(auths)
+	} else if usesEarliestReset(s.fallback) && ctx.Value(prevalidatedAuthCandidatesKey{}) != true {
+		availabilityCandidates = routingQuotaAvailabilityAuths(ctx, auths, now, routingRequestedModel(ctx, model), opts.Headers)
+	}
 	if isCountTokensOperationMetadata(opts.Metadata) {
-		now := time.Now()
-		availabilityCandidates := auths
-		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
-			availabilityCandidates = positiveWeightAuths(auths)
-		}
 		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
@@ -1993,11 +1995,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if opts.Metadata != nil {
 			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = primaryID
 		}
-	}
-	now := s.now()
-	availabilityCandidates := auths
-	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
-		availabilityCandidates = positiveWeightAuths(auths)
 	}
 	if primaryID == "" {
 		if isKeepalive {

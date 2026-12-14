@@ -301,6 +301,8 @@ func routingViewForAuth(auth *Auth, now time.Time, model ...string) routingQuota
 		if normalized != nil && normalized.ObservedAt.After(weekly.received) {
 			if choice := routingResetForSnapshot(normalized, now, model...); choice.rank == 1 {
 				weekly.at = choice.at
+			} else if !choice.rollover.IsZero() {
+				weekly.at = choice.rollover
 			}
 		}
 		view.weekly = weekly.at
@@ -365,8 +367,12 @@ func routingResetForAuth(auth *Auth, now time.Time, model ...string) routingRese
 
 func routingResetForSnapshot(snapshot *RoutingQuotaSnapshot, now time.Time, model ...string) routingResetChoice {
 	var choice routingResetChoice
+	var rollover time.Time
 	for _, w := range applicableRoutingWindows(snapshot, model...) {
 		if !w.ResetAt.After(now) {
+			if w.PeriodSeconds == 604800 && w.ResetAt.After(routingWindowUsageAt(w, snapshot.ObservedAt)) && w.ResetAt.After(rollover) {
+				rollover = w.ResetAt
+			}
 			continue
 		}
 		rank := 2
@@ -378,6 +384,7 @@ func routingResetForSnapshot(snapshot *RoutingQuotaSnapshot, now time.Time, mode
 			choice = candidate
 		}
 	}
+	choice.rollover = rollover
 	return choice
 }
 
