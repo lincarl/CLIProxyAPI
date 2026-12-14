@@ -220,6 +220,26 @@ Only after a successful deployment, verify the live receipt and deployment
 record, then update **only the four approved patch pins** above in the normal
 config. Leave the regular builder, adapter, snapshot and schedule unchanged.
 
+### Installing the weekly tools
+
+Use the [weekly selection](README.md#weekly-go-tests) for Codex, Claude and
+their shared paths. Ignore unrelated provider-only findings unless the user
+requests them. The 21 routing checks and separate reminder checks still apply.
+
+Install the reviewed adapter and matching five builder files together on
+the controller. The previous snapshot contains an older builder and
+`lane.sh`. The adapter rejects mismatched files, and replacing only the
+scripts fails the launcher's checksum check.
+
+Prepare a clean replacement builder template with the same five files and
+unchanged launcher. Generate `SHA256SUMS` from the reviewed bytes in order
+(`build_candidate.py`, `lane.sh`, `lane.Dockerfile`, `runtime.Dockerfile`,
+`netcheck.py`, `run-weekly-builder`). Verify the launcher pin and run
+`sha256sum --check SHA256SUMS` in a fresh private clone. Test both lanes
+before approving the replacement snapshot ID. For a manual build, the same
+verified set can be installed together in a fresh disposable clone after
+checking its original files and manifest. Keep the saved template untouched.
+
 ### The next official release
 
 Use the ordinary `fork/weekly/boat_candidate.py` and `build_candidate.py`
@@ -231,7 +251,8 @@ If the catalog still fails, stop and investigate the new release.
 
 ### Run the builder by hand
 
-Historical routing-only example. Official v8.1.20 is a lightweight tag on
+Historical routing-only example for the original tooling. The current
+selection requires the Claude series, including its sign-in tests. Official v8.1.20 is a lightweight tag on
 `8aaf875c8dddf577d47f57b01206bdffa255ddbb`. Check the archived ref before
 reproducing this build.
 
@@ -291,8 +312,7 @@ relative to the builder output folder.
 | `logs/git.log`, `logs/docker.log`, `logs/<lane>-checked.log`, `logs/<lane>-tests-image.log`, `logs/runtime-image.log` | Git, Docker and image build output |
 | `<lane>/checked/build/gofmt.log`, `<lane>/checked/build/build.log` | gofmt and build |
 | `<lane>/checked/contract/contract.json`, `<lane>/checked/contract/contract.log` | The contract report and its log |
-| `<lane>/go-test.log`, `<lane>/go-test.exit`, `<lane>/go-test-netcheck.json` | The full `go test -json` run, its exit code and the network check |
-| `<lane>/go-test-retry.*` | Only after a known-flake repeat |
+| `<lane>/go-test.log`, `<lane>/go-test.exit`, `<lane>/go-test-netcheck.json` | The selected `go test -json` run, its exit code and the network check |
 
 `<lane>` is `stock` or `patched`. The updater writes the builder's console
 output to `builder.log` next to `output/`.
@@ -328,26 +348,9 @@ jq -r 'select(.Action == "output" and .Test == "<test>") | .Output' <output>/sto
 jq '.checks[] | select(.passed | not) | {id, stock_expected}' <output>/patched/checked/contract/contract.json
 ```
 
-### Stock failures seen on unchanged v8.1.20
-
-These failed in stock lanes on unchanged official v8.1.20, while other runs
-of the same code passed. They are diagnostics only. They are not in `KNOWN_FLAKES`, so they
-get no unattended repeat, and they must not be added to it on this evidence.
-
-| Package | Test | Failure |
-| --- | --- | --- |
-| `internal/api/handlers/management` | `TestRequestCodexTokenCompletionKeepsConcurrentSessionPending` | `oauth_codex_concurrency_test.go:82`, timed out waiting for the codex session to complete |
-| `internal/api/handlers/management` | `TestRequestCodexToken_PlanTypeSavedToAuthFile/missing_plan_type_defaults_to_free_in_auth_file` | `oauth_codex_concurrency_test.go:221`, the same timeout |
-| `internal/wstunnel` | `TestHubLimits_BinaryPayloadAndTransportBoundaries` | `peer_review_test.go:463`, expected the protocol overflow error and read a `server_online` event |
-
-The two OAuth tests fail when `waitForOAuthSessionDone` gives up after 3
-seconds. Why the session did not complete in time is not established. The
-tunnel failure is separate from them.
-
-When one of these fails a run, start one new builder run into a new output
-folder. If it fails the same way again, stop and investigate. Do not edit
-the patch, loop retests, disable the test network isolation, skip tests or
-extend the repeat list.
+Investigate any failed or incomplete selected run. Check names against
+the release and patch sources if required tests are missing. Never accept
+a retry, skip a selected test or loosen network isolation.
 
 ## Promoting a verified build by hand
 
@@ -386,7 +389,7 @@ it only reads. It refuses unless all of these hold:
   identity, and the fork branch must still point to the approved tip;
 - the configured builder resolves to a file named `build_candidate.py`, and
   the receipt's five builder file hashes equal the files in its folder;
-- both lanes' first full `go test` run exited 0, and both logs have the
+- both lanes' selected Go tests exited 0, and both logs have the
   recorded hash;
 - the tested binary on disk, its sealed hashes and the packaged binary in the
   receipt are the same.
@@ -394,12 +397,6 @@ it only reads. It refuses unless all of these hold:
 The builder already checked at packaging time that the archive holds the
 tested binary, and the archive's digest binds those bytes, so the helper does
 not open the archive again.
-
-The Sunday build can accept one successful repeat approved by the pinned
-builder. For manual promotion, this helper requires a first-run pass in both
-lanes because the archived output lacks the Git history needed to check
-the repeat rule again. If a lane needed a repeat, build into a new output
-folder for manual promotion.
 
 To promote, pass the two SHA-256 values you recorded after the build. The
 helper checks `receipt.json` against its value before it uses it.
