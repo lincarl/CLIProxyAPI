@@ -306,6 +306,7 @@ class Fixture:
         self.sha = {}
         self.git("init", "-q", "-b", "main", self.work, cwd=root)
         self.commit("upstream base", {"go.mod": "module fixture\n", "main.go": "package main\n\nfunc main() {\n\tprintln(\"stock\")\n}\n",
+                                      "cmd/server/main_exit_test.go": "func TestServerExitHelper(t *testing.T) {}\n",
                                       "Dockerfile": DOCKERFILE, "config.example.yaml": "port: 8317\n", "other.txt": "1\n"})
         self.tag("v1.0.0")
         self.commit("upstream next", {"other.txt": "2\n"})
@@ -819,30 +820,30 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         for lane, args in zip(("stock", "patched"), runs):
             with self.subTest(lane=lane):
-                self.assertTrue(args, "unrestricted go test")
-                pattern, *packages = args
-                for package in ("internal/runtime/executor", "sdk/api/handlers/openai", "sdk/api/handlers/claude",
-                                "sdk/cliproxy/auth", "internal/auth/codex", "internal/auth/claude", "internal/httpwire"):
+                self.assertTrue(args)
+                self.assertEqual(len(args) % 3, 0)
+                packages = [pkg for group in args[2::3] for pkg in group.split()]
+                self.assertEqual(len(packages), len(set(packages)))
+                for package in ("cmd/server", "internal/runtime/executor", "sdk/api/handlers/openai",
+                                "sdk/api/handlers/claude", "internal/signature", "sdk/cliproxy/auth",
+                                "internal/auth/codex", "internal/auth/claude", "internal/httpwire"):
                     self.assertIn("./" + package, packages)
                 for package in packages:
                     self.assertNotRegex(package, r"\.\.\.|wstunnel|wsrelay|home|plugin|gemini|aistudio|devin")
-                for test in ("TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
+                required = {test for _, test in bc.selected_go_tests(lane)}
+                for test in ("TestMissingConfigExitsWithFailure", "TestMalformedConfigExitsWithFailure",
+                             "TestServerOccupiedPortExitsWithFailure", "TestServerInterruptExitsSuccessfully",
+                             "TestConvertOpenAIRequestToClaude_SystemDoesNotBreakUserTurnAndCacheBoundary",
+                             "TestCodexExecutorExecuteSurfacesTerminalStreamError", "TestClaudeExecutorStreamCompleteNoError",
                              "TestManagementV8SessionAffinityRelease", "TestCodexNoRefreshTokenRemovedFromAutoRefreshQueue",
                              "TestWebsocketSessionIsolatesReusableConnectionByProxy", "TestManagerExecuteStream_CPASessionID_AffinityOnAndOff"):
-                    self.assertRegex(test, pattern)
-                for mixed_home_case in ("TestManagementV8SessionAffinityAccessControlAndNoV0Route",
-                                        "TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode",
-                                        "TestCodexAutoRefreshRequiresRenewalCredential"):
-                    self.assertNotRegex(mixed_home_case, pattern)
-                for test in ("TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait", TUNNEL_TEST,
-                             "TestHubBudget_ExhaustedTenantDoesNotStarveAnotherTenant", "TestCustomMagicHeaders_CPASessionID_Gemini",
-                             "TestDevinRefreshClearsOmittedQuotaDeadlines", "TestRoutingQuotaPluginDelegationRemainsStrategyLocal",
-                             "TestClaudeExecutorStreamCompleteNoErrorForOtherProvider"):
-                    self.assertNotRegex(test, pattern)
+                    self.assertIn(test, required)
+                self.assertNotIn("TestConvertOpenAIRequestToClaude_AppendOnlyHistoryKeepsTranslatedPrefix", required)
                 for test in ("TestClaudeRenewalRejectsDespiteExpiredWeeklyDate", "TestClaudeDiscoveryAfterPluginRollover",
                              "TestClaudeSparseQuotaPollKeepsRejectionAge", "TestClaudeDirectAffinitySkipsExhaustedTier",
-                             "TestClaudeReregisterCloneReplacesQuotaOwner", "TestCredentialListClaudeRefreshExpiryAfterLoad"):
-                    self.assertEqual(bool(re.search(pattern, test)), lane == "patched", test)
+                             "TestClaudeReregisterCloneReplacesQuotaOwner", "TestCredentialListClaudeRefreshExpiryAfterLoad",
+                             "TestRoutingQuotaSDKRenewalPreservesOwnerObservations"):
+                    self.assertEqual(test in required, lane == "patched", test)
 
     def test_zero_exit_with_missing_or_invalid_go_evidence_stops_the_lane(self):
         for lane, log in (("stock", ""), ("patched", "go: no tests to run\n")):
@@ -857,6 +858,66 @@ class BuilderTest(unittest.TestCase):
 
 
 class GoEvidenceTest(unittest.TestCase):
+    def test_future_tests_follow_package_file_and_name_scope(self):
+        included = {
+            "internal/translator/codex/claude/new": "TestNewConversion",
+            "internal/translator/claude/openai/responses/new": "TestConvertOpenAIRequestToClaude_AppendOnlyHistoryKeepsTranslatedPrefix",
+            "sdk/api/handlers/claude/new": "TestNewMessage",
+            "internal/signature/claude_new": "TestNewSignature",
+            "internal/runtime/executor/codex_new": "TestNewRequest",
+            "internal/runtime/executor/issue": "TestClaudeNewRequest",
+            "internal/runtime/executor/websocket_new": "TestNewConnection",
+            "sdk/cliproxy/auth/selector": "TestNewAffinity",
+        }
+        excluded = {
+            "internal/runtime/executor/aistudio_executor": "TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait",
+            "internal/runtime/executor/claude_new": "TestKimiExecutor",
+            "internal/runtime/executor/gemini_executor": "TestOtherRequest",
+            "internal/runtime/executor/custom_magic_headers": "TestCustomMagicHeaders_CPASessionID_Gemini",
+            "internal/runtime/executor/helps/relay_sse_buffer": "TestNewRelayCase",
+            "internal/runtime/executor/helps/utls_client": "TestClaudeCodeTLSClientHelloCapture",
+            "sdk/cliproxy/auth/routing_quota": "TestRoutingQuotaPluginDelegationRemainsStrategyLocal",
+            "sdk/cliproxy/auth/home_scheduler": "TestOtherScheduler",
+            "sdk/cliproxy/auth/conductor": "TestDevinRefreshClearsOmittedQuotaDeadlines",
+            "internal/api/server_tunnel": TUNNEL_TEST,
+            "internal/runtime/executor/codex_executor_include_issue7833": "TestCodexSharedFormatNonOpenAIIncludeIsolation_Issue7833",
+            "internal/thinking/thinking_snake_case": "TestStripThinkingConfig_SnakeCaseAndCamelCaseContainers",
+            "internal/thinking/summary": "TestSummaryConfig_SnakeCaseAndCamelCaseContainers",
+            "internal/wstunnel/hub": "TestHubBudget_ExhaustedTenantDoesNotStarveAnotherTenant",
+            "cmd/server/main": "TestServerExitHelper",
+        }
+        declarations = [f"HEAD:{path}_test.go:func {name}(t *testing.T) {{"
+                        for path, name in (included | excluded).items()]
+        selected, args = bc.go_test_plan("stock", declarations)
+        self.assertEqual(selected - bc.selected_go_tests("stock"),
+                         {(os.path.dirname(path), name) for path, name in included.items()})
+        for path, name in (included | excluded).items():
+            matches = [bool(re.search(run, name) and not re.search(skip, name))
+                       for run, skip, packages in zip(args[::3], args[1::3], args[2::3])
+                       if "./" + os.path.dirname(path) in packages.split()]
+            self.assertEqual(any(matches), path in included, name)
+        self.assertIn("incomplete", bc.go_log_problem("stock", passing_go_log("stock"), selected))
+        for subtest in ("Home_renewal", "home_enabled_returns_404", "home_503_bound_auth_unavailable"):
+            self.assertRegex(subtest, bc.SUBTEST_SKIP)
+
+    def test_quota_tables_keep_native_and_normalized_provider_observations(self):
+        root = "TestRoutingQuotaSameWindowUpdatePreservesDenialBasis"
+        log = passing_go_log("patched")
+        events = [json.loads(line) for line in log.splitlines()]
+        point = next(i for i, e in enumerate(events) if e.get("Test") == "TestClaudeDirectAffinitySkipsExhaustedTier")
+        run = dict(events[point], Test=root)
+        table = [run]
+        for value in ("true", "false"):
+            case = dict(run, Test=f"{root}/X-Codex-/late=false/plugin={value}/new-reset=true")
+            table.extend([case, dict(case, Action="pass")])
+        events[point:point] = [*table, dict(run, Action="pass")]
+        self.assertIsNone(bc.go_log_problem("patched", "\n".join(map(json.dumps, events))))
+
+    def test_a_passing_package_without_any_test_is_not_coverage(self):
+        events = [json.loads(line) for line in passing_go_log("stock").splitlines()]
+        log = "\n".join(json.dumps(e) for e in events if not (e.get("Test") and e["Package"].endswith("/cmd/server")))
+        self.assertIn("incomplete", bc.go_log_problem("stock", log) or "")
+
     def test_slash_in_a_single_subtest_name_needs_no_intermediate_run(self):
         test = "TestClaudeExecutor_Issue7000PayloadRulesRemainFinal"
         events = [json.loads(line) for line in passing_go_log("stock").splitlines()]
@@ -881,7 +942,12 @@ class GoEvidenceTest(unittest.TestCase):
             "duplicate": [run, passed, run, passed],
             "unexpected test": [run, passed, dict(run, Test="TestDevinRefresh"), dict(passed, Test="TestDevinRefresh")],
             "orphan subtest": [child, dict(child, Action="pass"), run, passed],
+            "nested provider": [run, dict(child, Test=test + "/oauth/providers/aistudio"),
+                                dict(child, Action="pass", Test=test + "/oauth/providers/aistudio"), passed],
+            "nested Home": [run, dict(child, Test=test + "/execute/home_concurrency_busy_preserved"),
+                            dict(child, Action="pass", Test=test + "/execute/home_concurrency_busy_preserved"), passed],
             "unfinished subtest": [run, child, passed],
+            "skipped subtest": [run, child, dict(child, Action="skip"), passed],
             "failed subtest": [run, child, dict(child, Action="fail"), passed],
             "invalid output": [run, dict(run, Action="output", Output=[]), passed],
             "malformed timing": [run, dict(passed, Elapsed="0")],

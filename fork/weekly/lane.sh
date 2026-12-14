@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: lane.sh <step>... (gofmt, build, seal, contract, verify) or lane.sh go-test <pattern> <packages...>
+# Usage: lane.sh <step>... (gofmt, build, seal, contract, verify) or lane.sh go-test <run> <skip> <packages> ...
 # lane.Dockerfile runs gofmt and build as builder, seal and verify as root and contract as the
 # contract user; build_candidate.py runs go-test in the go test container. Each other step
 # writes <step>.log and <step>.exit; the builder on the host decides what they mean.
@@ -56,8 +56,14 @@ for step in "$@"; do
     go-test)
       python3 -I /tools/netcheck.py >&2 || exit 97
       shift
-      [ "$#" -ge 2 ] && [ -n "$1" ] || exit 2
-      cd /app && exec timeout --kill-after=30 3600 go test -json -count=1 -run "$@" 2>&1 ;;
+      [ "$#" -ge 3 ] && cd /app || exit 2
+      set -f
+      while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || exit 2
+        timeout --kill-after=30 3600 go test -json -count=1 -run "$1" -skip "$2" $3 2>&1 || exit $?
+        shift 3
+      done
+      exit 0 ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done

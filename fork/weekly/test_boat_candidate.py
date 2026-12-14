@@ -373,6 +373,13 @@ home = Path"""))
         self.receipt["lanes"]["patched"]["go_test"]["log_sha256"] = digest(path)
         self.refused("normal", reason="incomplete go test evidence")
 
+    def test_rejects_replaced_quota_check_even_if_the_log_hash_matches(self):
+        path = self.fixture / "patched/go-test.log"
+        path.write_bytes(path.read_bytes().replace(b"TestRoutingQuotaSDKRenewalPreservesOwnerObservations",
+                                                   b"TestRoutingQuotaSDKRenewalPreservesOwnerObservationsExtra"))
+        self.receipt["lanes"]["patched"]["go_test"]["log_sha256"] = digest(path)
+        self.refused("normal", reason="incomplete go test evidence")
+
     def test_invalid_cli_pins_never_start_boat(self):
         for values in (dict(snapshot_id="not-a-uuid"), dict(tag="v1/../bad"), dict(patch_tip="abc"),
                        dict(tag=PINS["patch_base_tag"]), dict(launcher_sha256=None), dict(launcher_sha256="bad")):

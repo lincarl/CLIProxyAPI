@@ -41,7 +41,7 @@ gate that stops it.
 | Branch | Holds | Who changes it |
 | --- | --- | --- |
 | `main` | A mirror of official `main` | Only the Sunday run, by fast-forward. Never commit to it. |
-| `patches/claude-v8.1.23` | Claude series based on official v8.1.23. It combines [#8948](https://github.com/router-for-me/CLIProxyAPI/pull/8948), a minimal Claude routing extension and the 72-hour sign-in reminder. | Review the linear series and approve its base, ref and tip together before use. |
+| `patches/claude-v8.1.25` | Eleven commits for Claude routing, quota and the 72-hour sign-in reminder on official v8.1.25. | Review the linear series and approve its base, ref and tip together before use. |
 | `patches/soonest-reset` | Archived routing-only series on v8.1.20 | Historical reference. Keep its commits available for comparison. |
 | `ops/weekly-builder` | The tooling in `fork/weekly/`: builder, operator helpers, this runbook | A person, through review. None of it goes into an image. |
 
@@ -78,12 +78,17 @@ to the tooling itself.
 ```sh
 gh api repos/router-for-me/CLIProxyAPI/releases/latest --jq '.tag_name, .draft, .prerelease'
 git ls-remote https://github.com/router-for-me/CLIProxyAPI.git 'refs/tags/<tag>' 'refs/tags/<tag>^{}'
-git ls-remote https://github.com/lincarl/CLIProxyAPI.git refs/heads/patches/claude-v8.1.23
+git ls-remote https://github.com/router-for-me/CLIProxyAPI.git 'refs/tags/v8.1.25' 'refs/tags/v8.1.25^{}'
+git ls-remote https://github.com/lincarl/CLIProxyAPI.git refs/heads/patches/claude-v8.1.25
 ```
 
 The `^{}` line, when present, is the commit an annotated tag points to. The
 branch must exist and point to the approved tip. If it moved, review and
 approve the new tip before building.
+
+The reviewed series starts at v8.1.25 (`4481f79016da72643d06e06989b570cef92de95e`)
+and ends at `4d22317e0c17fb205a1ebccbf614c0c88e2e3746`. The reference replay
+uses v8.1.27 (`466d4c96b57575601b078317a09e5ee12a142f54`).
 
 ### One-off catalog correction for v8.1.23
 
