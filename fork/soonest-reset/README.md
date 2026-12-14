@@ -19,8 +19,10 @@ Once those turns are spent, the earliest future
 whose turn yielded no weekly header ranks behind known deadlines. If no
 deadlines are known, eligible accounts rotate. A five-hour reset never decides
 the order. Both five-hour and weekly exhaustion can make an account unavailable.
-A usable lower tier takes over when needed. If all tiers are exhausted, the
-proxy refuses the request without trying a rejected account.
+A usable lower tier takes over when needed. The SDK's session affinity selector
+also checks quota before reusing a binding or selecting a priority tier when
+called directly. If all tiers are exhausted, the proxy refuses the request
+without trying a rejected account.
 
 Discovery uses the request already being routed. It sends no status request,
 background inference or duplicate generation. A token count and a selection
@@ -47,10 +49,14 @@ to Home. This patch adds no quota calls or storage.
   cannot replace a newer deadline with its earlier headers. The 45-minute
   freshness limit still applies to usage and exhaustion. Sparse replies keep
   supplied five-hour and weekly evidence at its original age. The retained
-  deadline alone cannot clear a newer rejection.
+  deadline alone cannot clear a newer rejection. A rejection still counts
+  when the reset in the same reply has already passed. When an SDK executor
+  returns quota headers for only one window, the other window keeps its
+  original age.
 - The selector reserves the turn at selection time, even if the request fails.
   Concurrent generations share that reservation. After the reported weekly
-  boundary passes, one more turn can learn the next deadline. Corrections no
+  boundary passes, one more turn can learn the next deadline. This also
+  applies to a plugin deadline that was valid when received. Corrections no
   more than 84 hours after the last probed boundary count as the same rollover.
   Without a reported weekly boundary there is no timer to retry discovery.
 - By default a model switch reuses the credential's deadline and discovery
@@ -61,8 +67,10 @@ to Home. This patch adds no quota calls or storage.
 - Restarting loses in-memory observations and reservations. Removal and
   re-registration, account replacement and a manual quota reset can also
   require discovery again. Both `account_uuid` and `accountUuid` identify the
-  Claude account. If tokens rotate during a generation, a matching account
-  identity or unchanged renewal grant lets routing use timestamped headers
+  Claude account. Re-registering a cloned credential for another account
+  drops inherited routing observations and keeps newly supplied evidence.
+  If tokens rotate during a generation, a matching account identity or
+  unchanged renewal grant lets routing use timestamped headers
   from that request. They cannot change credential health or start a cooldown.
   A manual reset or successful operator verification also blocks these late
   observations in the affected pool. Rebuilding the selector clears its
@@ -89,6 +97,7 @@ to Home. This patch adds no quota calls or storage.
    absent.
 3. Keep the original order of all ten patches from
    `60c4f9a7395c20c140d244740a766158137efbae..63c697e63bf352d6d0bf5da581141001c43d8e47`.
+   Apply the follow-up fixes for Claude quota handling and SDK affinity last.
    [The checker](../claude-login-alert/README.md) warns only for a provider-confirmed
    Claude sign-in deadline in the next 72 hours. Its signed credential metadata
    and delivery state are independent of routing.

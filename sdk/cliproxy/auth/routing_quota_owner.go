@@ -64,7 +64,13 @@ func routingQuotaOwnerChanged(existing, incoming *Auth, mode updateAuthMode) boo
 
 // Discard inherited observations but keep genuinely new data supplied by the
 // operation that replaced the owner. Its new credential version fences old probes.
-func resetRoutingQuotaOwner(q *QuotaState, incoming, previous QuotaState, now time.Time) {
+func resetRoutingQuotaOwner(auth *Auth, incoming, previous QuotaState, now time.Time) {
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			invalidateResetQuotaObservation(&state.Quota, now)
+		}
+	}
+	q := &auth.Quota
 	invalidateResetQuotaObservation(q, now)
 	if incoming.ObservedAt.After(previous.ObservedAt) && !incoming.ObservedAt.After(now) {
 		q.Signals = maps.Clone(incoming.Signals)

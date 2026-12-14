@@ -195,6 +195,8 @@ func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt 
 		changed := false
 		if strings.EqualFold(current.Provider, "codex") {
 			changed = current.Quota.retainCodexRoutingPools(headers, nil, observedAt, scope, "")
+		} else if strings.EqualFold(current.Provider, "claude") {
+			changed = current.Quota.retainRoutingScope(current.Provider, headers, observedAt, "", "")
 		}
 		if current.Quota.ObserveResponseHeadersForProvider(current.Provider, headers, observedAt) {
 			current.Quota.observationModel = scope

@@ -293,7 +293,6 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if auth.RegistrationEpoch != 0 {
 		auth.CopilotCatalog = nil
 	}
-	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	auth.antigravitySuppressionOwner = m.AntigravitySuppressionOwnerID()
 	if strings.EqualFold(auth.Provider, "antigravity") {
 		auth.antigravityEnumRegistrationID = newAntigravityEnumRegistrationID()
@@ -302,9 +301,14 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
+		if auth.RegistrationEpoch != 0 && routingQuotaOwnerChanged(existing, auth, updateModeReplace) {
+			auth.quotaOwnerVersion = auth.CredentialVersion
+			resetRoutingQuotaOwner(auth, auth.Quota, existing.Quota, now)
+		}
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
 	}
+	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	auth.Generation = 1
 	aliasTableBeforeSave := m.oauthModelAlias.Load()
 	// Serialize this credential, but release the manager lock during store I/O.
@@ -868,12 +872,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 	}
 	if quotaOwnerChanged {
-		resetRoutingQuotaOwner(&auth.Quota, incomingQuota, existing.Quota, now)
-		for _, state := range auth.ModelStates {
-			if state != nil {
-				invalidateResetQuotaObservation(&state.Quota, now)
-			}
-		}
+		resetRoutingQuotaOwner(auth, incomingQuota, existing.Quota, now)
 	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
